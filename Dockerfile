@@ -17,7 +17,7 @@ RUN ./tools/build-css.sh \
 # Runtime: small Alpine base. curl stays because existing compose.yaml
 # files run `curl` as their healthcheck; sqlite is for backups
 # (`sqlite3 … ".backup …"`); su-exec drops root after fixing data ownership.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 RUN apk add --no-cache ca-certificates curl sqlite su-exec tzdata \
   # same user and ids as the previous cloudron/base image, so existing
   # data volumes stay readable
