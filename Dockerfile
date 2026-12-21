@@ -1,7 +1,7 @@
 # Build stage: runs natively on the build machine and cross-compiles, so
 # multi-arch images need no emulation. Tailwind's standalone CLI builds the
 # stylesheet; no Node needed.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 # libstdc++/libgcc: runtime for the Tailwind CLI (musl build)
@@ -17,7 +17,7 @@ RUN ./tools/build-css.sh \
 # Runtime: small Alpine base. curl stays because existing compose.yaml
 # files run `curl` as their healthcheck; sqlite is for backups
 # (`sqlite3 … ".backup …"`); su-exec drops root after fixing data ownership.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ca-certificates curl sqlite su-exec tzdata \
   # same user and ids as the previous cloudron/base image, so existing
   # data volumes stay readable
