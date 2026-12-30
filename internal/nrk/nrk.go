@@ -121,6 +121,7 @@ type FetchOptions struct {
 	// failure backoff).
 	SkipEpisodeIDs map[string]bool
 	// StopEpisodeIDs end a newest-first walk (nil = use SkipEpisodeIDs).
+	// Ignored if NRK still returns an oldest-first (sort=asc) listing.
 	StopEpisodeIDs   map[string]bool
 	CursorHref       *string
 	OnEpisodeFailure OnEpisodeFailure
@@ -579,21 +580,58 @@ type NewEpisodesResult struct {
 	Gone bool
 }
 
+// listingSort returns the "sort" query parameter from href (e.g. "asc" or
+// "desc"), or "" when absent or unparseable.
+func listingSort(href string) string {
+	u, err := url.Parse(href)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Query().Get("sort"))
+}
+
+func linkHref(l *link) string {
+	if l == nil {
+		return ""
+	}
+	return l.Href
+}
+
+// isAscendingListing reports whether an episodes page is ordered oldest-first.
+// Sequential podcasts default to sort=asc on NRK's catalog endpoint, so known
+// episodes appear on earlier pages and newly published ones at the end.
+func isAscendingListing(href string, page *episodesPage) bool {
+	for _, candidate := range []string{linkHref(page.Links.Self), linkHref(page.Links.Next), href} {
+		if sort := listingSort(candidate); sort != "" {
+			return sort == "asc"
+		}
+	}
+	return page.SeriesType == "sequential"
+}
+
 // GetNewEpisodes is the cheap refresh for non-umbrella series with fresh
-// metadata: it walks the newest-first listing until a page contains a
-// known episode, resolving manifests only for new ones. nil means the
-// first page failed transiently.
+// metadata: it walks the listing until a page contains a known episode,
+// resolving manifests only for new ones. If a fresh walk starts on an
+// oldest-first (sort=asc / sequential) listing with more pages, it switches
+// to sort=desc so newest episodes appear on page 1 and early-stop still works
+// (falling back to walking forward if NRK still returns an ascending page).
+// nil means the first page failed transiently.
 func (c *Client) GetNewEpisodes(seriesID string, kind store.CatalogKind, opts FetchOptions) *NewEpisodesResult {
 	episodes := []episodeWithMedia{}
 	href := "/radio/catalog/" + string(kind) + "/" + seriesID + "/episodes?page=1&pageSize=50"
 	if opts.CursorHref != nil {
 		href = *opts.CursorHref
 	}
+	if !strings.HasPrefix(href, "/") {
+		href = "/" + href
+	}
 	previous := href
 	stop := opts.StopEpisodeIDs
 	if stop == nil {
 		stop = opts.SkipEpisodeIDs
 	}
+	ascending := false
+	switchedDesc := false
 
 	for p := 0; p < 10 && href != ""; p++ {
 		var body episodesPage
@@ -608,6 +646,17 @@ func (c *Client) GetNewEpisodes(seriesID string, kind store.CatalogKind, opts Fe
 			prev := previous
 			return &NewEpisodesResult{Episodes: parseEpisodes(episodes), ResumeHref: &prev}
 		}
+		// Multi-page sequential shows default to sort=asc (oldest first).
+		// Switch page 1 to sort=desc before resolving manifests so we inspect
+		// newest episodes first and stop at StopEpisodeIDs instead of walking
+		// the full archive; single-page shows need no extra request.
+		if p == 0 && opts.CursorHref == nil && !switchedDesc && body.Links.Next != nil && isAscendingListing(href, &body) {
+			switchedDesc = true
+			href += "&sort=desc"
+			previous = href
+			p--
+			continue
+		}
 		candidates := body.Embedded.Episodes
 		reportClipIDs(opts.OnClipIDs, candidates)
 		fresh := filterSkipped(candidates, opts.SkipEpisodeIDs)
@@ -617,17 +666,25 @@ func (c *Client) GetNewEpisodes(seriesID string, kind store.CatalogKind, opts Fe
 			prev := previous
 			return &NewEpisodesResult{Episodes: parseEpisodes(episodes), ResumeHref: &prev}
 		}
+		if isAscendingListing(href, &body) {
+			ascending = true
+		}
 		sawKnown := false
-		for _, e := range candidates {
-			if stop[e.ID] {
-				sawKnown = true
-				break
+		if !ascending {
+			for _, e := range candidates {
+				if stop[e.ID] {
+					sawKnown = true
+					break
+				}
 			}
 		}
 		previous = href
 		href = ""
 		if !sawKnown && body.Links.Next != nil {
 			href = body.Links.Next.Href
+			if href != "" && !strings.HasPrefix(href, "/") {
+				href = "/" + href
+			}
 		}
 	}
 	result := &NewEpisodesResult{Episodes: parseEpisodes(episodes), SawAllPages: href == ""}

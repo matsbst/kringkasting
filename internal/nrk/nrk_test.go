@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1092,5 +1094,259 @@ func TestSeriesLinkValidation(t *testing.T) {
 		if got := seriesLink(tc.share, tc.kind, tc.path); got != tc.want {
 			t.Errorf("%s: seriesLink(%+v, %q, %q) = %q, want %q", tc.name, tc.share, tc.kind, tc.path, got, tc.want)
 		}
+	}
+}
+
+func sequentialEpisodesHandler(seriesID string, total int, honorDesc, omitSort bool, failPage int) func(method, rawURL string) testutil.Reply {
+	return func(method, rawURL string) testutil.Reply {
+		switch {
+		case method == "HEAD":
+			return testutil.Reply{Status: 200, Headers: map[string]string{"content-length": "1024"}}
+		case strings.Contains(rawURL, "/playback/manifest/"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{
+				map[string]any{"url": "https://podkast.nrk.no/ep.mp3"}}}})
+		case strings.Contains(rawURL, "/radio/catalog/podcast/"+seriesID+"/episodes"):
+			u, _ := url.Parse(rawURL)
+			page, _ := strconv.Atoi(u.Query().Get("page"))
+			if page < 1 {
+				page = 1
+			}
+			if failPage > 0 && page == failPage {
+				return testutil.Reply{Status: http.StatusServiceUnavailable}
+			}
+			sortParam := "asc"
+			if honorDesc && strings.EqualFold(u.Query().Get("sort"), "desc") {
+				sortParam = "desc"
+			}
+			start := (page - 1) * 50
+			end := min(start+50, total)
+			eps := make([]any, 0, max(0, end-start))
+			if sortParam == "desc" {
+				for i := total - start; i > total-end; i-- {
+					eps = append(eps, nrkEpisode(fmt.Sprintf("ep%03d", i)))
+				}
+			} else {
+				for i := start + 1; i <= end; i++ {
+					eps = append(eps, nrkEpisode(fmt.Sprintf("ep%03d", i)))
+				}
+			}
+			links := map[string]any{}
+			if !omitSort {
+				links["self"] = map[string]any{"href": fmt.Sprintf("/radio/catalog/podcast/%s/episodes?page=%d&pageSize=50&sort=%s", seriesID, page, sortParam)}
+			}
+			if end < total {
+				nextHref := fmt.Sprintf("/radio/catalog/podcast/%s/episodes?page=%d&pageSize=50", seriesID, page+1)
+				if !omitSort {
+					nextHref += "&sort=" + sortParam
+				}
+				links["next"] = map[string]any{"href": nextHref}
+			}
+			return jsonReply(map[string]any{
+				"seriesType": "sequential",
+				"_links":     links,
+				"_embedded":  map[string]any{"episodes": eps},
+			})
+		}
+		return testutil.Reply{Status: 404}
+	}
+}
+
+// Multi-page sequential podcasts default to sort=asc on NRK; GetNewEpisodes
+// switches page 1 to sort=desc so it fetches only the newest page(s), stops at
+// StopEpisodeIDs without walking the full archive, and skips manifests for
+// discarded/known episodes.
+func TestNewEpisodesSequentialSwitchesToDesc(t *testing.T) {
+	cases := []struct {
+		name      string
+		stored    int
+		published int
+		omitSort  bool
+		wantNew   []string
+	}{
+		{name: "60 stored + 1 new", stored: 60, published: 61, wantNew: []string{"ep061"}},
+		{name: "550 stored + 2 new (stops on page 1)", stored: 550, published: 552, wantNew: []string{"ep552", "ep551"}},
+		{name: "seriesType sequential without sort param", stored: 60, published: 61, omitSort: true, wantNew: []string{"ep061"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fake := newClient(t, sequentialEpisodesHandler("seq", tc.published, true, tc.omitSort, 0))
+			skip := map[string]bool{}
+			stop := map[string]bool{}
+			for i := 1; i <= tc.stored; i++ {
+				id := fmt.Sprintf("ep%03d", i)
+				skip[id] = true
+				// mimic updateFetch: newest 50 stored episodes form the stop boundary
+				if i > tc.stored-50 {
+					stop[id] = true
+				}
+			}
+
+			res := c.GetNewEpisodes("seq", store.KindPodcast, FetchOptions{
+				SkipEpisodeIDs: skip,
+				StopEpisodeIDs: stop,
+			})
+			if res == nil || !res.SawAllPages || res.ResumeHref != nil {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			var gotIDs []string
+			for _, e := range res.Episodes {
+				gotIDs = append(gotIDs, e.ID)
+			}
+			if fmt.Sprint(gotIDs) != fmt.Sprint(tc.wantNew) {
+				t.Errorf("new episodes = %v, want %v", gotIDs, tc.wantNew)
+			}
+			// 1 initial page-1 probe + 1 sort=desc page 1 (never walks page 2+)
+			if got := fake.Count("/radio/catalog/podcast/seq/episodes"); got != 2 {
+				t.Errorf("listing requests = %d, want 2 (%v)", got, fake.Requests)
+			}
+			if got := fake.Count("sort=desc"); got != 1 {
+				t.Errorf("sort=desc requests = %d, want 1", got)
+			}
+			if got := fake.Count("page=2"); got != 0 {
+				t.Errorf("page=2 requests = %d, want 0", got)
+			}
+			if got := fake.Count("/playback/manifest/"); got != len(tc.wantNew) {
+				t.Errorf("manifest requests = %d, want %d (known episodes must be skipped)", got, len(tc.wantNew))
+			}
+		})
+	}
+
+	// If page 2 of the sort=desc walk fails transiently, ResumeHref must point
+	// to the sort=desc page 1 cursor rather than the original default URL.
+	t.Run("sort=desc checkpoint tracks desc cursor on page 2 failure", func(t *testing.T) {
+		c, fake := newClient(t, sequentialEpisodesHandler("seq", 115, true, false, 2))
+		skip := map[string]bool{}
+		stop := map[string]bool{}
+		for i := 1; i <= 60; i++ {
+			id := fmt.Sprintf("ep%03d", i)
+			skip[id] = true
+			if i > 10 {
+				stop[id] = true
+			}
+		}
+		res := c.GetNewEpisodes("seq", store.KindPodcast, FetchOptions{
+			SkipEpisodeIDs: skip,
+			StopEpisodeIDs: stop,
+		})
+		wantResume := "/radio/catalog/podcast/seq/episodes?page=1&pageSize=50&sort=desc"
+		if res == nil || res.SawAllPages || res.ResumeHref == nil || *res.ResumeHref != wantResume {
+			t.Fatalf("unexpected result: %+v (want ResumeHref %q)", res, wantResume)
+		}
+		if len(res.Episodes) != 50 {
+			t.Errorf("page 1 episodes = %d, want 50", len(res.Episodes))
+		}
+		if got := fake.Count("/radio/catalog/podcast/seq/episodes"); got != 3 {
+			t.Errorf("listing requests = %d, want 3 (probe + desc p1 + failed desc p2)", got)
+		}
+	})
+}
+
+// Defensive fallback: if the server ignores sort=desc and keeps returning
+// sort=asc, GetNewEpisodes disables StopEpisodeIDs early-stopping and walks
+// forward once without looping, still discovering new episodes on later pages.
+func TestNewEpisodesSequentialFallbackWhenSortDescIgnored(t *testing.T) {
+	c, fake := newClient(t, sequentialEpisodesHandler("seq", 122, false, false, 0))
+	skip := map[string]bool{}
+	stop := map[string]bool{}
+	for i := 1; i <= 120; i++ {
+		id := fmt.Sprintf("ep%03d", i)
+		skip[id] = true
+		if i > 70 {
+			stop[id] = true
+		}
+	}
+
+	res := c.GetNewEpisodes("seq", store.KindPodcast, FetchOptions{
+		SkipEpisodeIDs: skip,
+		StopEpisodeIDs: stop,
+	})
+	if res == nil || !res.SawAllPages || res.ResumeHref != nil {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	var gotIDs []string
+	for _, e := range res.Episodes {
+		gotIDs = append(gotIDs, e.ID)
+	}
+	if fmt.Sprint(gotIDs) != "[ep121 ep122]" {
+		t.Errorf("new episodes = %v, want [ep121 ep122]", gotIDs)
+	}
+	// initial page 1 + single sort=desc attempt + page 2 + page 3
+	if got := fake.Count("/radio/catalog/podcast/seq/episodes"); got != 4 {
+		t.Errorf("listing requests = %d, want 4 (%v)", got, fake.Requests)
+	}
+	if got := fake.Count("sort=desc"); got != 1 {
+		t.Errorf("sort=desc requests = %d, want 1 (must only retry once)", got)
+	}
+	if got := fake.Count("/playback/manifest/"); got != 2 {
+		t.Errorf("manifest requests = %d, want 2", got)
+	}
+}
+
+// Single-page sequential shows (doemt-style, no next link) must NOT make a
+// second sort=desc request.
+func TestNewEpisodesSequentialSinglePageNoExtraRequest(t *testing.T) {
+	c, fake := newClient(t, sequentialEpisodesHandler("doemt", 8, true, false, 0))
+	skip := map[string]bool{}
+	for i := 1; i <= 7; i++ {
+		skip[fmt.Sprintf("ep%03d", i)] = true
+	}
+
+	res := c.GetNewEpisodes("doemt", store.KindPodcast, FetchOptions{
+		SkipEpisodeIDs: skip,
+		StopEpisodeIDs: skip,
+	})
+	if res == nil || !res.SawAllPages || res.ResumeHref != nil {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(res.Episodes) != 1 || res.Episodes[0].ID != "ep008" {
+		t.Fatalf("episodes = %+v, want [ep008]", res.Episodes)
+	}
+	if got := fake.Count("/radio/catalog/podcast/doemt/episodes"); got != 1 {
+		t.Errorf("listing requests = %d, want 1 (%v)", got, fake.Requests)
+	}
+	if got := fake.Count("sort=desc"); got != 0 {
+		t.Errorf("sort=desc requests = %d, want 0 for single-page show", got)
+	}
+	if got := fake.Count("/playback/manifest/"); got != 1 {
+		t.Errorf("manifest requests = %d, want 1", got)
+	}
+}
+
+// Standard (sort=desc) listings still stop early as soon as a page hits
+// StopEpisodeIDs, without fetching subsequent archive pages.
+func TestNewEpisodesStandardStopsEarly(t *testing.T) {
+	c, fake := newClient(t, func(method, rawURL string) testutil.Reply {
+		switch {
+		case method == "HEAD":
+			return testutil.Reply{Status: 200}
+		case strings.Contains(rawURL, "/playback/manifest/"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{
+				map[string]any{"url": "https://podkast.nrk.no/ep.mp3"}}}})
+		case strings.Contains(rawURL, "/episodes?page=1"):
+			return jsonReply(map[string]any{
+				"seriesType": "standard",
+				"_links": map[string]any{
+					"self": map[string]any{"href": "/radio/catalog/podcast/std/episodes?page=1&pageSize=50&sort=desc"},
+					"next": map[string]any{"href": "/radio/catalog/podcast/std/episodes?page=2&pageSize=50&sort=desc"},
+				},
+				"_embedded": map[string]any{"episodes": []any{nrkEpisode("newest"), nrkEpisode("known")}},
+			})
+		case strings.Contains(rawURL, "/episodes?page=2"):
+			t.Error("standard sort=desc listing must not fetch page 2 after seeing a known episode")
+			return testutil.Reply{Status: 500}
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	res := c.GetNewEpisodes("std", store.KindPodcast, FetchOptions{
+		SkipEpisodeIDs: map[string]bool{"known": true},
+		StopEpisodeIDs: map[string]bool{"known": true},
+	})
+	if res == nil || !res.SawAllPages || len(res.Episodes) != 1 || res.Episodes[0].ID != "newest" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if fake.Count("/episodes?page=") != 1 {
+		t.Errorf("listing requests = %d, want 1", fake.Count("/episodes?page="))
 	}
 }
