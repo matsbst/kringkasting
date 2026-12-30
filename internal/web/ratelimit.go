@@ -100,6 +100,30 @@ func (l *limiter) allowScoped(scope, client string, clientCapacity, clientRefill
 	return true
 }
 
+// allowClient applies only a per-client limit (no shared global bucket), for
+// endpoints where flooding from other addresses must never lock out a
+// legitimate client (such as passkey login).
+func (l *limiter) allowClient(scope, client string, capacity, refill float64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := clock.Now()
+	key := scope + ":" + client
+	if l.clients[key] == nil {
+		l.makeRoom(now)
+	}
+	return l.take(l.clients, key, capacity, refill, now)
+}
+
+// refundClient returns the token a successful allowClient took, for per-client
+// limits that should only count failures (passkey logins).
+func (l *limiter) refundClient(scope, client string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b := l.clients[scope+":"+client]; b != nil {
+		b.tokens++
+	}
+}
+
 // refundScoped returns the tokens a successful allowScoped took, for limits
 // that should only count failures (admin logins).
 func (l *limiter) refundScoped(scope, client string) {

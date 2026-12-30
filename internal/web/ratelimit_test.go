@@ -60,6 +60,30 @@ func TestScopedLimitChecksClientFirst(t *testing.T) {
 	}
 }
 
+func TestClientOnlyLimitAndRefund(t *testing.T) {
+	defer clock.Unpin()
+	clock.Pin(time.Now())
+	l := newLimiter(stats.New())
+	for i := range 2 {
+		if !l.allowClient("p", "a", 2, 0) {
+			t.Fatalf("client burst request %d refused", i+1)
+		}
+	}
+	if l.allowClient("p", "a", 2, 0) {
+		t.Fatal("client over burst allowed")
+	}
+	if _, ok := l.global["p"]; ok {
+		t.Error("allowClient must not touch global buckets")
+	}
+	l.refundClient("p", "a")
+	if !l.allowClient("p", "a", 2, 0) {
+		t.Error("refundClient did not return the client token")
+	}
+	if _, ok := l.global["p"]; ok {
+		t.Error("refundClient must not touch global buckets")
+	}
+}
+
 // Rotating client ids can't grow the limiter without bound, and the
 // global bucket still holds.
 func TestLimiterIsBounded(t *testing.T) {

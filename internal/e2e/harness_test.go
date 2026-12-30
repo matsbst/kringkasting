@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -189,7 +190,7 @@ func (i *instance) do(r request) *http.Response {
 		req.Host = r.host
 	}
 	if r.remote != "" {
-		req.RemoteAddr = r.remote + ":1234"
+		req.RemoteAddr = net.JoinHostPort(r.remote, "1234")
 	}
 	for k, v := range r.headers {
 		req.Header.Set(k, v)
