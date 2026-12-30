@@ -6,6 +6,18 @@ func TestFeedIDs(t *testing.T) {
 	if Season("hele_historien", "watergate") != "hele_historien/sesong/watergate" {
 		t.Error("season id must mirror NRK's URL structure")
 	}
+	if Season("Musikkhistorier", "Miles-Davis--Bak-Mytene") != "musikkhistorier/sesong/miles-davis--bak-mytene" {
+		t.Error("Season must canonicalize series and season ids to lowercase")
+	}
+	for in, want := range map[string]string{
+		"Musikkhistorier": "musikkhistorier",
+		"musikkhistorier": "musikkhistorier",
+		"Musikkhistorier/sesong/Miles-Davis--Bak-Mytene": "musikkhistorier/sesong/miles-davis--bak-mytene",
+	} {
+		if got := Canonical(in); got != want {
+			t.Errorf("Canonical(%q) = %q, want %q", in, got, want)
+		}
+	}
 	if r := Parse("a/sesong/b"); r.SeriesID != "a" || r.SeasonID != "b" {
 		t.Errorf("parse season: %+v", r)
 	}

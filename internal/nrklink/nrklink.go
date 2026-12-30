@@ -106,5 +106,7 @@ func Parse(query string) (Link, Result) {
 			return Link{}, Unsupported
 		}
 	}
+	link.SeriesID = feedid.Canonical(link.SeriesID)
+	link.SeasonID = feedid.Canonical(link.SeasonID)
 	return link, Supported
 }

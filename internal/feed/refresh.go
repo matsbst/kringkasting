@@ -113,7 +113,7 @@ func (f *Feeds) initialFetch(id string) (*store.Series, error) {
 	} else {
 		f.retry.Clear("refresh:" + id)
 	}
-	return f.readOr(id, series), nil
+	return f.readOr(series.ID, series), nil
 }
 
 func (f *Feeds) readOr(id string, fallback *store.Series) *store.Series {
@@ -257,7 +257,7 @@ func (f *Feeds) fullRefresh(existing *store.Series, skip map[string]bool, onFail
 	} else {
 		f.retry.Clear("refresh:" + id)
 	}
-	return f.readOr(id, existing)
+	return f.readOr(update.ID, existing)
 }
 
 // IntervalHoursFor adapts the refresh cadence to how actively a show
@@ -291,6 +291,7 @@ func refreshIntervalHours(series *store.Series) float64 {
 // conservative end of the jitter range), so the fast path never serves
 // anything the slow path would have refreshed.
 func (f *Feeds) MetaIsFresh(id string) bool {
+	id = feedid.Canonical(id)
 	meta, err := f.store.ReadSeriesMeta(id)
 	if err != nil || meta == nil {
 		return false
@@ -359,6 +360,7 @@ func (f *Feeds) fetchSeries(id string) (*store.Series, error) {
 // needed. Concurrent requests for the same feed share one fetch. (nil,
 // nil) means NRK doesn't know the feed.
 func (f *Feeds) GetSeries(id string) (*store.Series, error) {
+	id = feedid.Canonical(id)
 	f.mu.Lock()
 	if until, ok := f.notFoundUntil[id]; ok {
 		if until.After(clock.Now()) {

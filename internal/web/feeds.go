@@ -19,9 +19,19 @@ const (
 	feedSMaxAge = 60 * 60
 )
 
+func redirectFeed(w http.ResponseWriter, feedID string) {
+	w.Header().Set("Location", "/api/feeds/"+feedID)
+	setCacheHeaders(w, 86400, 86400)
+	w.WriteHeader(http.StatusMovedPermanently)
+}
+
 func (s *Server) seriesFeed(w http.ResponseWriter, r *http.Request, seriesID string) {
 	if !feedid.ValidResource(seriesID) {
 		writeJSON(w, http.StatusBadRequest, message{"Invalid series id"})
+		return
+	}
+	if canonical := feedid.Canonical(seriesID); canonical != seriesID {
+		redirectFeed(w, canonical)
 		return
 	}
 	s.serveFeed(w, r, seriesID)
@@ -34,7 +44,12 @@ func (s *Server) seasonFeed(w http.ResponseWriter, r *http.Request, seriesID, se
 		writeJSON(w, http.StatusBadRequest, message{"Invalid feed id"})
 		return
 	}
-	s.serveFeed(w, r, feedid.Season(seriesID, seasonID))
+	canonical := feedid.Season(seriesID, seasonID)
+	if feedid.Canonical(seriesID) != seriesID || feedid.Canonical(seasonID) != seasonID {
+		redirectFeed(w, canonical)
+		return
+	}
+	s.serveFeed(w, r, canonical)
 }
 
 // serveFeed serves a whole series or a customSeason feed by feed id (also
@@ -66,7 +81,7 @@ func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, feedID string
 		writeJSON(w, http.StatusNotFound, message{"Series not found"})
 		return
 	}
-	s.respondFeed(w, r, feedID, s.Cache.Render(series, origin))
+	s.respondFeed(w, r, series.ID, s.Cache.Render(series, origin))
 }
 
 func (s *Server) respondFeed(w http.ResponseWriter, r *http.Request, feedID string, rendered feed.Rendered) {
@@ -104,6 +119,7 @@ func (s *Server) chapters(w http.ResponseWriter, r *http.Request, seriesID, epis
 		writeJSON(w, http.StatusBadRequest, message{"Invalid id"})
 		return
 	}
+	seriesID = feedid.Canonical(seriesID)
 	if !s.limiter.allowScoped("chapters", clientKey(r), 20, 0.5, 60, 1) {
 		tooManyRequests(w, 30)
 		return

@@ -21,8 +21,17 @@ const seasonSeparator = "/sesong/"
 // ValidResource reports whether id is a well-formed NRK id.
 func ValidResource(id string) bool { return resourceID.MatchString(id) }
 
-// Season builds a season feed id.
-func Season(seriesID, seasonID string) string { return seriesID + seasonSeparator + seasonID }
+// Canonical returns the canonical lowercase form of a feed id (or series/season
+// slug). NRK's catalog matches series and season slugs case-insensitively and
+// publishes them in lowercase; canonicalizing prevents mixed-case URLs from
+// bypassing caches or splitting SQLite rows. Episode ids are case-sensitive
+// and must not be passed here.
+func Canonical(id string) string { return strings.ToLower(id) }
+
+// Season builds a canonical season feed id.
+func Season(seriesID, seasonID string) string {
+	return Canonical(seriesID) + seasonSeparator + Canonical(seasonID)
+}
 
 // Ref is a parsed feed id; SeasonID is empty for whole-series feeds.
 type Ref struct{ SeriesID, SeasonID string }
