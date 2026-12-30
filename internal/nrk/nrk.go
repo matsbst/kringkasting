@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -248,6 +249,34 @@ func lastImage(images []image) string {
 	return images[len(images)-1].URL
 }
 
+// preferredImage picks the largest square artwork variant, falling back to
+// the standard image array when NRK provides no squareImage (common for
+// radio series).
+func preferredImage(square, wide []image) string {
+	if url := lastImage(square); url != "" {
+		return url
+	}
+	return lastImage(wide)
+}
+
+// seriesLink returns NRK's share link when it is an HTTPS URL on nrk.no,
+// falling back to the canonical radio.nrk.no path for the catalog kind.
+func seriesLink(share *link, kind store.CatalogKind, path string) string {
+	if share != nil {
+		if u, err := url.Parse(share.Href); err == nil && u.Scheme == "https" && u.User == nil {
+			host := strings.ToLower(u.Hostname())
+			if host == "nrk.no" || (strings.HasSuffix(host, ".nrk.no") && !strings.HasPrefix(host, ".")) {
+				return share.Href
+			}
+		}
+	}
+	segment := "podkast"
+	if kind == store.KindSeries {
+		segment = "serie"
+	}
+	return "https://radio.nrk.no/" + segment + "/" + path
+}
+
 type mediaResult int
 
 const (
@@ -402,8 +431,8 @@ func (c *Client) GetSeries(seriesID string, opts FetchOptions) (*store.Series, O
 		s := seriesBody.Series
 		return &store.Series{
 			ID: s.ID, Title: s.Titles.Title, Subtitle: s.Titles.Subtitle,
-			Link:          "https://radio.nrk.no/podkast/" + s.ID,
-			ImageURL:      lastImage(s.SquareImage),
+			Link:          seriesLink(seriesBody.Links.Share, kind, s.ID),
+			ImageURL:      preferredImage(s.SquareImage, s.Image),
 			LastFetchedAt: clock.Now(),
 			CatalogKind:   &kind,
 			IsUmbrella:    seriesBody.SeriesType == "umbrella",
@@ -523,8 +552,8 @@ func (c *Client) GetSeason(seriesID, seasonID string, opts FetchOptions) (*store
 		k := kind
 		return &store.Series{
 			ID: feedID, Title: body.Titles.Title, Subtitle: body.Titles.Subtitle,
-			Link:          "https://radio.nrk.no/podkast/" + feedID,
-			ImageURL:      lastImage(body.SquareImage),
+			Link:          seriesLink(body.Links.Share, kind, feedID),
+			ImageURL:      preferredImage(body.SquareImage, body.Image),
 			LastFetchedAt: clock.Now(),
 			CatalogKind:   &k,
 			Episodes:      parseEpisodes(episodes),

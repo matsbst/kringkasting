@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/matsbst/kringkasting/internal/clock"
+	"github.com/matsbst/kringkasting/internal/nrklink"
 	"github.com/matsbst/kringkasting/internal/retry"
 	"github.com/matsbst/kringkasting/internal/stats"
 	"github.com/matsbst/kringkasting/internal/store"
@@ -780,5 +781,129 @@ func TestAudioManifestSkipsEncryptedAssets(t *testing.T) {
 	}
 	if _, res := c.episodeWithDownloadLink(Episode{ID: "all_enc", EpisodeID: "l_all_enc"}, "podcast"); res != mediaGone {
 		t.Errorf("all encrypted assets: got %v, want mediaGone", res)
+	}
+}
+
+// Radio series (KindSeries) and seasons without squareImage fall back to the
+// standard image array for artwork and use NRK's share link (or /serie/…)
+// instead of a broken /podkast/ link.
+func TestRadioSeriesArtworkAndLinks(t *testing.T) {
+	c, _ := newClient(t, func(method, url string) testutil.Reply {
+		switch {
+		case strings.HasSuffix(url, "/radio/catalog/series/with-share"):
+			return jsonReply(map[string]any{
+				"seriesType": "standard", "type": "series",
+				"_links": map[string]any{"share": map[string]any{"href": "https://radio.nrk.no/serie/custom-share"}},
+				"series": map[string]any{
+					"id":     "with-share",
+					"titles": map[string]any{"title": "Radioteatret"},
+					"image": []any{
+						map[string]any{"url": "https://gfx.nrk.no/wide-300", "width": 300},
+						map[string]any{"url": "https://gfx.nrk.no/wide-1920", "width": 1920},
+					},
+				},
+			})
+		case strings.HasSuffix(url, "/radio/catalog/series/no-share"):
+			return jsonReply(map[string]any{
+				"seriesType": "standard", "type": "series",
+				"series": map[string]any{
+					"id":     "no-share",
+					"titles": map[string]any{"title": "Uten delelenke"},
+					"image":  []any{map[string]any{"url": "https://gfx.nrk.no/fallback-wide", "width": 1280}},
+				},
+			})
+		case strings.HasSuffix(url, "/radio/catalog/series/with-share/seasons/2026"):
+			return jsonReply(map[string]any{
+				"titles": map[string]any{"title": "2026"},
+				"_links": map[string]any{"share": map[string]any{"href": "https://radio.nrk.no/serie/custom-share/sesong/2026"}},
+				"image": []any{
+					map[string]any{"url": "https://gfx.nrk.no/s-300", "width": 300},
+					map[string]any{"url": "https://gfx.nrk.no/s-1920", "width": 1920},
+				},
+			})
+		case strings.HasSuffix(url, "/radio/catalog/series/no-share/seasons/2026"):
+			return jsonReply(map[string]any{
+				"titles": map[string]any{"title": "2026"},
+				"image":  []any{map[string]any{"url": "https://gfx.nrk.no/s-fallback", "width": 960}},
+			})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/both-images"):
+			return jsonReply(map[string]any{
+				"seriesType": "standard", "type": "podcast",
+				"_links": map[string]any{"share": map[string]any{"href": "https://radio.nrk.no/podkast/both-images"}},
+				"series": map[string]any{
+					"id":          "both-images",
+					"titles":      map[string]any{"title": "Both"},
+					"squareImage": []any{map[string]any{"url": "https://gfx.nrk.no/square-1000", "width": 1000}},
+					"image":       []any{map[string]any{"url": "https://gfx.nrk.no/wide-1920", "width": 1920}},
+				},
+			})
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	s, outcome := c.GetSeries("with-share", FetchOptions{MetadataOnly: true})
+	if outcome != Found || s.CatalogKind == nil || *s.CatalogKind != store.KindSeries ||
+		s.ImageURL != "https://gfx.nrk.no/wide-1920" || s.Link != "https://radio.nrk.no/serie/custom-share" {
+		t.Errorf("GetSeries(with-share): got %+v (%v)", s, outcome)
+	}
+
+	s, outcome = c.GetSeries("no-share", FetchOptions{MetadataOnly: true})
+	if outcome != Found || s.ImageURL != "https://gfx.nrk.no/fallback-wide" || s.Link != "https://radio.nrk.no/serie/no-share" {
+		t.Errorf("GetSeries(no-share): got %+v (%v)", s, outcome)
+	}
+
+	s, outcome = c.GetSeries("both-images", FetchOptions{MetadataOnly: true})
+	if outcome != Found || s.ImageURL != "https://gfx.nrk.no/square-1000" || s.Link != "https://radio.nrk.no/podkast/both-images" {
+		t.Errorf("GetSeries(both-images): got %+v (%v)", s, outcome)
+	}
+
+	season, outcome := c.GetSeason("with-share", "2026", FetchOptions{MetadataOnly: true})
+	if outcome != Found || season.CatalogKind == nil || *season.CatalogKind != store.KindSeries ||
+		season.ImageURL != "https://gfx.nrk.no/s-1920" || season.Link != "https://radio.nrk.no/serie/custom-share/sesong/2026" {
+		t.Errorf("GetSeason(with-share/2026): got %+v (%v)", season, outcome)
+	}
+
+	season, outcome = c.GetSeason("no-share", "2026", FetchOptions{MetadataOnly: true})
+	if outcome != Found || season.ImageURL != "https://gfx.nrk.no/s-fallback" ||
+		season.Link != "https://radio.nrk.no/serie/no-share/sesong/2026" {
+		t.Errorf("GetSeason(no-share/2026): got %+v (%v)", season, outcome)
+	}
+
+	res, outcome := c.Resolve(nrklink.Link{Kind: nrklink.Series, SeriesID: "with-share", SeasonID: "2026"})
+	if outcome != Found || len(res.Shows) != 2 ||
+		res.Shows[0].Link != "https://radio.nrk.no/serie/custom-share/sesong/2026" ||
+		res.Shows[1].Link != "https://radio.nrk.no/serie/custom-share" {
+		t.Errorf("Resolve(with-share/2026): got %+v (%v)", res, outcome)
+	}
+}
+
+// seriesLink only accepts HTTPS share links on nrk.no or *.nrk.no; http://,
+// untrusted hosts, userinfo URLs, and malformed values fall back to the
+// canonical radio.nrk.no path for the catalog kind.
+func TestSeriesLinkValidation(t *testing.T) {
+	cases := []struct {
+		name  string
+		share *link
+		kind  store.CatalogKind
+		path  string
+		want  string
+	}{
+		{"https radio.nrk.no", &link{Href: "https://radio.nrk.no/serie/custom"}, store.KindSeries, "id", "https://radio.nrk.no/serie/custom"},
+		{"https nrk.no", &link{Href: "https://nrk.no/program/id"}, store.KindSeries, "id", "https://nrk.no/program/id"},
+		{"https uppercase host", &link{Href: "https://RADIO.NRK.NO/serie/custom"}, store.KindSeries, "id", "https://RADIO.NRK.NO/serie/custom"},
+		{"http scheme rejected", &link{Href: "http://radio.nrk.no/serie/custom"}, store.KindSeries, "id", "https://radio.nrk.no/serie/id"},
+		{"untrusted host rejected", &link{Href: "https://evil.example/serie/custom"}, store.KindSeries, "id", "https://radio.nrk.no/serie/id"},
+		{"suffix spoofing rejected", &link{Href: "https://evilnrk.no/serie/custom"}, store.KindPodcast, "pod", "https://radio.nrk.no/podkast/pod"},
+		{"leading dot host rejected", &link{Href: "https://.nrk.no/serie/custom"}, store.KindSeries, "id", "https://radio.nrk.no/serie/id"},
+		{"userinfo rejected", &link{Href: "https://nrk.no@evil.example/x"}, store.KindSeries, "id", "https://radio.nrk.no/serie/id"},
+		{"userinfo on nrk host rejected", &link{Href: "https://user@radio.nrk.no/serie/custom"}, store.KindSeries, "id", "https://radio.nrk.no/serie/id"},
+		{"javascript scheme rejected", &link{Href: "javascript:alert(1)"}, store.KindPodcast, "pod", "https://radio.nrk.no/podkast/pod"},
+		{"nil share series fallback", nil, store.KindSeries, "id/sesong/2026", "https://radio.nrk.no/serie/id/sesong/2026"},
+		{"nil share podcast fallback", nil, store.KindPodcast, "pod/sesong/s1", "https://radio.nrk.no/podkast/pod/sesong/s1"},
+	}
+	for _, tc := range cases {
+		if got := seriesLink(tc.share, tc.kind, tc.path); got != tc.want {
+			t.Errorf("%s: seriesLink(%+v, %q, %q) = %q, want %q", tc.name, tc.share, tc.kind, tc.path, got, tc.want)
+		}
 	}
 }

@@ -61,6 +61,7 @@ type seriesResponse struct {
 	} `json:"series"`
 	Links struct {
 		Seasons []link `json:"seasons"`
+		Share   *link  `json:"share"`
 	} `json:"_links"`
 }
 
@@ -69,7 +70,10 @@ type seasonResponse struct {
 	Titles      titles  `json:"titles"`
 	SquareImage []image `json:"squareImage"`
 	Image       []image `json:"image"`
-	Embedded    struct {
+	Links       struct {
+		Share *link `json:"share"`
+	} `json:"_links"`
+	Embedded struct {
 		Episodes *struct {
 			Embedded struct {
 				Episodes []Episode `json:"episodes"`

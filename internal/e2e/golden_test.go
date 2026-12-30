@@ -94,7 +94,9 @@ func TestSearchAndPages(t *testing.T) {
 		`href="podcast://kringkasting.example/api/feeds/musikklivet"`,
 		`href="overcast://x-callback-url/add?url=https%3A%2F%2Fkringkasting.example%2Fapi%2Ffeeds%2Fmusikklivet"`,
 		`addrssfeed=aHR0cHM6Ly9rcmluZ2thc3RpbmcuZXhhbXBsZS9hcGkvZmVlZHMvbXVzaWtrbGl2ZXQ"`,
-		`href="https://radio.nrk.no/podkast/musikklivet"`)
+		`href="https://radio.nrk.no/serie/musikklivet"`,
+		`href="https://radio.nrk.no/podkast/musikk_fra_nrk_super"`,
+		`href="https://radio.nrk.no/podkast/musikk_fra_nrk_super/sesong/musikk-fra-dyredilla"`)
 	if got := strings.Count(search, "<article"); got != 10 {
 		t.Errorf("page_home_search: %d cards, want 10", got)
 	}

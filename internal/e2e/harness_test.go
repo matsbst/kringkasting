@@ -256,10 +256,15 @@ func readGolden(t *testing.T, name string) golden {
 	return g
 }
 
-// Intentional correction to the Deno baseline: feeds link a stylesheet for
-// browsers right after the XML declaration, which changes their bodies and
-// so their ETags. correctedETags maps a baseline ETag to the corrected one,
-// for the conditional-GET goldens that follow each feed's 200.
+// Intentional corrections to the Deno baseline:
+//  1. Feeds link a stylesheet for browsers right after the XML declaration.
+//  2. Radio series without squareImage (radioteatret-nrk-p1pluss) now fall
+//     back to their standard image array for artwork and use NRK's /serie/
+//     share link instead of the broken /podkast/ link.
+//
+// Both change feed bodies and therefore ETags. correctedETags maps a baseline
+// ETag to the corrected one, for the conditional-GET goldens that follow each
+// feed's 200.
 var correctedETags = map[string]string{}
 
 const xmlDeclaration = `<?xml version="1.0" encoding="UTF-8"?>`
@@ -273,6 +278,17 @@ func correctFeed(g *golden) {
 	}
 	g.body = xmlDeclaration + `<?xml-stylesheet type="text/css" href="` + feed.Stylesheet + `"?>` +
 		strings.TrimPrefix(g.body, xmlDeclaration)
+	const (
+		oldRadioteatretLink = `<link>https://radio.nrk.no/podkast/radioteatret-nrk-p1pluss</link>`
+		newRadioteatretLink = `<link>https://radio.nrk.no/serie/radioteatret-nrk-p1pluss</link>`
+		radioteatretArt     = `https://gfx.nrk.no/oV0gH0DGH19zeYelu06MrwUJ_dzSZYOnWubCEBVd7JOA`
+	)
+	if strings.Contains(g.body, oldRadioteatretLink) {
+		g.body = strings.Replace(g.body, oldRadioteatretLink, newRadioteatretLink, 1)
+		g.body = strings.Replace(g.body, `<ttl>60</ttl>`,
+			`<ttl>60</ttl><itunes:image href="`+radioteatretArt+`"/><image><url>`+radioteatretArt+
+				`</url><title>Radioteatret NRK P1+</title>`+newRadioteatretLink+`</image>`, 1)
+	}
 	corrected := feed.ETagFor(g.body)
 	correctedETags[g.headers["etag"]] = corrected
 	g.headers["etag"] = corrected
