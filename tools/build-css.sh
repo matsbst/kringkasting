@@ -4,17 +4,17 @@
 # the pinned SHA-256. Used locally and by the Dockerfile.
 set -eu
 
-VERSION=4.3.3
+VERSION=4.3.5
 platform="$(uname -s)-$(uname -m)"
 # Alpine (musl) needs Tailwind's musl builds
 if [ -f /etc/alpine-release ]; then platform="$platform-musl"; fi
 case "$platform" in
-  Darwin-arm64) asset=tailwindcss-macos-arm64 sum=cdf646702987a743464dff4d9c60fd4480d1c1e73dd819a9a67f1078815dce9d ;;
-  Darwin-x86_64) asset=tailwindcss-macos-x64 sum=7922e0953f2110c05976e3bf58f14e643d90427575e766b7d433f5f80cbee7e1 ;;
-  Linux-x86_64) asset=tailwindcss-linux-x64 sum=dc61b3ac6b8c9ca874c0cc4c57b2409791a64c5540404ca5f5367360babc313a ;;
-  Linux-aarch64 | Linux-arm64) asset=tailwindcss-linux-arm64 sum=55fd0b241214eff3de1e8ee4f22796662f2d2e7a49bcfca7477cfd0bac398195 ;;
-  Linux-x86_64-musl) asset=tailwindcss-linux-x64-musl sum=a04d34ceacc8f52cbe8920ad846cdeb61d3d0021dba32db0d1f77c9d9fad7a6c ;;
-  Linux-aarch64-musl | Linux-arm64-musl) asset=tailwindcss-linux-arm64-musl sum=71ea4be79c9de9827545682df3e040053fb535d37c71ed2cfdedf9385a0868e0 ;;
+  Darwin-arm64) asset=tailwindcss-macos-arm64 sum=f3f4f5d1727e2b693b8f1c9a1492b5dd87008c86ea286bee1589cb458e6235fc ;;
+  Darwin-x86_64) asset=tailwindcss-macos-x64 sum=a63702686a3ed048b3135d84a73be49ea9d47f880c9b20e54b3ef60934ad8cdf ;;
+  Linux-x86_64) asset=tailwindcss-linux-x64 sum=e47695cee3f0d90623a91f3939b08bdee610eb5ad99340adff9d4145b284d6cc ;;
+  Linux-aarch64 | Linux-arm64) asset=tailwindcss-linux-arm64 sum=ffcd0d21dbd7c605dc12743ff0c0b47debc963c86b399674084c1c8f2c96ecad ;;
+  Linux-x86_64-musl) asset=tailwindcss-linux-x64-musl sum=bb050edd13f15006d872a9bb1772b908618a8df6806d30bf095cba26a09e640b ;;
+  Linux-aarch64-musl | Linux-arm64-musl) asset=tailwindcss-linux-arm64-musl sum=564dad3028c029b0c69042c66a7a79873ed7289b73fcb7b37973fbf79cb9a32f ;;
   *) echo "unsupported platform $platform" >&2; exit 1 ;;
 esac
 
