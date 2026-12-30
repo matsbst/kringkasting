@@ -101,35 +101,42 @@ func (u *upstream) allowed(method, rawURL string) bool {
 // or 503 while a retry deadline for the URL or its origin is pending.
 // ok is true only when dst was filled.
 func (u *upstream) getJSON(rawURL string, dst any) (status int, ok bool) {
+	status, ok, _ = u.getJSONAttempt(rawURL, dst)
+	return status, ok
+}
+
+// getJSONAttempt is getJSON, plus attempted=false when no request reached NRK
+// (pending retry deadline, saturated local queue, or client shutdown).
+func (u *upstream) getJSONAttempt(rawURL string, dst any) (status int, ok bool, attempted bool) {
 	if !u.allowed("GET", rawURL) {
-		return 503, false
+		return 503, false, false
 	}
 	if err := u.acquire(); err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	defer u.release()
 	// a request that was in flight while we queued may have set a deadline
 	if !u.allowed("GET", rawURL) {
-		return 503, false
+		return 503, false, false
 	}
 
 	ctx, cancel := context.WithTimeout(u.ctx, requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	req.Header.Set("accept", "application/json")
 	resp, err := u.client.Do(req)
 	if err != nil && u.ctx.Err() != nil {
 		// shutting down: not NRK's fault, so no stats and no backoff
-		return 0, false
+		return 0, false, false
 	}
 	if err != nil {
 		log.Printf("GET %s failed: %v", rawURL, err)
 		u.stats.RecordUpstreamRequest(rawURL, "GET", 0)
 		u.retry.Defer("GET:"+rawURL, 0)
-		return 0, false
+		return 0, false, true
 	}
 	defer resp.Body.Close()
 	body := io.LimitReader(resp.Body, maxBody)
@@ -138,17 +145,17 @@ func (u *upstream) getJSON(rawURL string, dst any) (status int, ok bool) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		u.stats.RecordUpstreamRequest(rawURL, "GET", resp.StatusCode)
 		_, _ = io.Copy(io.Discard, body)
-		return resp.StatusCode, false
+		return resp.StatusCode, false, true
 	}
 	// counted once: as its status when usable, as a failure when not
 	if err := json.NewDecoder(body).Decode(dst); err != nil {
 		log.Printf("GET %s failed: %v", rawURL, err)
 		u.stats.RecordUpstreamRequest(rawURL, "GET", 0)
 		u.retry.Defer("GET:"+rawURL, 0)
-		return 0, false
+		return 0, false, true
 	}
 	u.stats.RecordUpstreamRequest(rawURL, "GET", resp.StatusCode)
-	return resp.StatusCode, true
+	return resp.StatusCode, true, true
 }
 
 // head returns the status and Content-Length of rawURL (for enclosure
