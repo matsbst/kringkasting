@@ -293,10 +293,15 @@ const (
 func compare(t *testing.T, name string, resp *http.Response, mode check) string {
 	t.Helper()
 	g := readGolden(t, name)
-	// Intentional correction to the Deno baseline: successful chapter documents
-	// use the media type advertised by the RSS tag. Error responses stay JSON.
+	// Intentional corrections to the Deno baseline: successful chapter documents
+	// use the media type advertised by the RSS tag and emit an empty array
+	// rather than null when an episode has no chapters (Podcasting 2.0 JSON
+	// Chapters v1.2.0). Error responses stay JSON.
 	if strings.HasPrefix(name, "chapters_") && g.status == http.StatusOK {
 		g.headers["content-type"] = "application/json+chapters"
+		if g.body == `{"version":"1.2.0","chapters":null}` {
+			g.body = `{"version":"1.2.0","chapters":[]}`
+		}
 	}
 	correctFeed(&g)
 	got := body(resp)

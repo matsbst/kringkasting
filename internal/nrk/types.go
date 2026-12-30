@@ -1,7 +1,5 @@
 package nrk
 
-import "encoding/json"
-
 // NRK API response shapes, covering only the fields Kringkasting reads.
 // Checked against the recorded responses in testdata/nrk and the opt-in
 // live tests (go test -tags live ./internal/nrk).
@@ -109,9 +107,8 @@ type clipManifest struct {
 
 // IndexPoint is a chapter marker on a single episode.
 type IndexPoint struct {
-	// Title is kept raw: absent and null must round-trip differently
-	Title      json.RawMessage `json:"title"`
-	StartPoint *string         `json:"startPoint"`
+	Title      *string `json:"title"`
+	StartPoint *string `json:"startPoint"`
 }
 
 // EpisodeDetail is /radio/catalog/{kind}/{id}/episodes/{episodeId}.

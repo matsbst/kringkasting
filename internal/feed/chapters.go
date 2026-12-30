@@ -1,8 +1,8 @@
 package feed
 
 import (
-	"encoding/json"
 	"log"
+	"math"
 	"sync"
 	"time"
 
@@ -19,12 +19,11 @@ const (
 	pruneInterval = time.Hour
 )
 
-// Chapter is one entry of a Podcasting 2.0 chapters file. Title keeps
-// NRK's raw value: absent is omitted and null stays null, as in the Deno
-// version's JSON.
+// Chapter is one entry of a Podcasting 2.0 JSON Chapters v1.2.0 file.
+// StartTime is required by the spec; Title is omitted when empty or absent.
 type Chapter struct {
-	Title     json.RawMessage `json:"title,omitempty"`
-	StartTime *float64        `json:"startTime,omitempty"`
+	Title     string   `json:"title,omitempty"`
+	StartTime *float64 `json:"startTime"`
 }
 
 // ChaptersResult is cached in app_state under "chapters:{series}:{episodeId}".
@@ -70,11 +69,11 @@ func (c *Chapters) Get(seriesID, feedEpisodeID string) ChaptersResult {
 	var cached ChaptersResult
 	hasCached := c.store.ReadState(key, &cached)
 	if hasCached && cached.Expires > clock.NowMs() {
-		return cached
+		return normalizeChapters(cached)
 	}
 	if !c.retry.Can(key) {
 		if hasCached {
-			return cached
+			return normalizeChapters(cached)
 		}
 		return ChaptersResult{Status: 503}
 	}
@@ -111,7 +110,7 @@ func (c *Chapters) fetch(key, seriesID, episodeID string, cached ChaptersResult,
 	fail := func() ChaptersResult {
 		c.retry.Defer(key, 0)
 		if hasCached {
-			return cached
+			return normalizeChapters(cached)
 		}
 		return ChaptersResult{Status: 503}
 	}
@@ -121,18 +120,23 @@ func (c *Chapters) fetch(key, seriesID, episodeID string, cached ChaptersResult,
 		return fail()
 	}
 	var chapters []Chapter
-	if episode != nil && episode.IndexPoints != nil {
+	if status == 200 {
 		chapters = []Chapter{}
-		for _, point := range episode.IndexPoints {
-			chapter := Chapter{Title: point.Title}
-			if point.StartPoint != nil && *point.StartPoint != "" {
-				seconds, err := nrk.DurationSeconds(*point.StartPoint)
-				if err != nil {
-					return fail()
+		if episode != nil {
+			for _, point := range episode.IndexPoints {
+				if point.StartPoint == nil || *point.StartPoint == "" {
+					continue
 				}
-				chapter.StartTime = &seconds
+				seconds, err := nrk.DurationSeconds(*point.StartPoint)
+				if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
+					continue
+				}
+				var title string
+				if point.Title != nil {
+					title = *point.Title
+				}
+				chapters = append(chapters, Chapter{Title: title, StartTime: &seconds})
 			}
-			chapters = append(chapters, chapter)
 		}
 	}
 	result := ChaptersResult{Status: status, Chapters: chapters}
@@ -144,6 +148,28 @@ func (c *Chapters) fetch(key, seriesID, episodeID string, cached ChaptersResult,
 		c.pruneNotFound()
 	}
 	return result
+}
+
+// normalizeChapters enforces Podcasting 2.0 JSON Chapters invariants on 200
+// results, including rows cached before this fix: chapters is always a non-nil
+// slice and every entry carries a valid finite non-negative startTime.
+func normalizeChapters(res ChaptersResult) ChaptersResult {
+	if res.Status != 200 {
+		return res
+	}
+	if len(res.Chapters) == 0 {
+		res.Chapters = []Chapter{}
+		return res
+	}
+	valid := make([]Chapter, 0, len(res.Chapters))
+	for _, ch := range res.Chapters {
+		if ch.StartTime == nil || math.IsNaN(*ch.StartTime) || math.IsInf(*ch.StartTime, 0) || *ch.StartTime < 0 {
+			continue
+		}
+		valid = append(valid, ch)
+	}
+	res.Chapters = valid
+	return res
 }
 
 // pruneNotFound deletes expired 404 results, at most once per
