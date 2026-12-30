@@ -27,8 +27,10 @@ const (
 	// ceremonyTTL is how long a started registration or login stays valid
 	ceremonyTTL = 3 * time.Minute
 	// maxCeremonies bounds the ones waiting at once
-	maxCeremonies  = 1000
-	ceremonyCookie = "kringkasting_ceremony"
+	maxCeremonies = 1000
+	// maxClientLoginCeremonies bounds waiting login ceremonies per client
+	maxClientLoginCeremonies = 10
+	ceremonyCookie           = "kringkasting_ceremony"
 	// userHandleKey stores the admin's random WebAuthn user handle
 	userHandleKey  = "admin-user-handle"
 	maxPasskeys    = 20
@@ -39,6 +41,7 @@ type ceremony struct {
 	session  webauthn.SessionData
 	register bool
 	name     string
+	client   string
 	expires  time.Time
 	seq      uint64
 }
@@ -129,6 +132,9 @@ func (p *passkeys) start(w http.ResponseWriter, secure bool, c ceremony) {
 			delete(p.ceremonies, key)
 		}
 	}
+	if !c.register && c.client != "" {
+		p.capClientLogins(c.client)
+	}
 	for len(p.ceremonies) >= maxCeremonies {
 		p.evictCeremony()
 	}
@@ -138,6 +144,30 @@ func (p *passkeys) start(w http.ResponseWriter, secure bool, c ceremony) {
 	p.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: ceremonyCookie, Value: id, Path: "/admin", HttpOnly: true, Secure: secure,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(ceremonyTTL.Seconds())})
+}
+
+// capClientLogins evicts client's oldest waiting login ceremonies until fewer
+// than maxClientLoginCeremonies remain (caller holds p.mu), so one client
+// cannot fill the shared map even if the rate limiter resets.
+func (p *passkeys) capClientLogins(client string) {
+	for {
+		count := 0
+		var victim string
+		var victimC ceremony
+		for key, cur := range p.ceremonies {
+			if cur.register || cur.client != client {
+				continue
+			}
+			if count == 0 || betterEvictionTarget(cur, victimC) {
+				victim, victimC = key, cur
+			}
+			count++
+		}
+		if count < maxClientLoginCeremonies {
+			return
+		}
+		delete(p.ceremonies, victim)
+	}
 }
 
 // evictCeremony drops one waiting ceremony (caller holds p.mu): the oldest
@@ -292,8 +322,9 @@ func (s *Server) passkeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 func (s *Server) passkeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 	// per-client only (no shared global bucket), so flooding from other
 	// addresses can never lock out the admin under ADMIN_PASSKEY_ONLY;
-	// one-at-a-time ceremony eviction bounds memory
-	if !s.limiter.allowClient("passkeybegin", clientKey(r), 10, 0.1) {
+	// per-client and total ceremony caps with oldest-first eviction bound memory
+	client := clientKey(r)
+	if !s.limiter.allowClient("passkeybegin", client, 10, 0.1) {
 		writeJSON(w, http.StatusTooManyRequests, message{"For mange forsøk. Vent litt og prøv igjen."})
 		return
 	}
@@ -309,20 +340,24 @@ func (s *Server) passkeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, message{"Kunne ikke starte innloggingen"})
 		return
 	}
-	s.passkeys.start(w, s.isHTTPS(r), ceremony{session: *session})
+	s.passkeys.start(w, s.isHTTPS(r), ceremony{session: *session, client: client})
 	writeJSON(w, http.StatusOK, assertion)
 }
 
 func (s *Server) passkeyLoginFinish(w http.ResponseWriter, r *http.Request) {
-	// failed attempts count against the same limit as token logins
-	client := clientKey(r)
-	if !s.limiter.allowScoped("adminlogin", client, 5, 1.0/60, 20, 1.0/30) {
-		writeJSON(w, http.StatusTooManyRequests, message{"For mange forsøk. Vent et minutt og prøv igjen."})
-		return
-	}
+	// Consume the ceremony first so junk POSTs without a real ceremony cookie
+	// return 400 and never spend a rate-limit token. Limit verification per
+	// client only (no shared global bucket and separate from token login's
+	// adminlogin bucket) so floods from other addresses can never lock out
+	// the admin under ADMIN_PASSKEY_ONLY.
 	c, ok := s.passkeys.finish(r, false)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, message{"Innloggingen gikk ut på tid, prøv igjen"})
+		return
+	}
+	client := clientKey(r)
+	if !s.limiter.allowClient("passkeyfinish", client, 5, 1.0/60) {
+		writeJSON(w, http.StatusTooManyRequests, message{"For mange forsøk. Vent et minutt og prøv igjen."})
 		return
 	}
 	user, err := s.adminUser()
@@ -339,7 +374,7 @@ func (s *Server) passkeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, message{"Passnøkkelen ble ikke godtatt"})
 		return
 	}
-	s.limiter.refundScoped("adminlogin", client)
+	s.limiter.refundClient("passkeyfinish", client)
 	if id := user.byID[base64.RawURLEncoding.EncodeToString(credential.ID)]; id != "" {
 		if stored, err := json.Marshal(credential); err == nil {
 			if err := s.Store.UsePasskey(id, stored); err != nil {

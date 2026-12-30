@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -133,12 +134,17 @@ func (k *softKey) get(t *testing.T, options []byte) []byte {
 // admin.js does; answer turns the options into the device's response.
 func ceremony(t *testing.T, app *instance, kind, cookie string, answer func([]byte) []byte) (*http.Response, string) {
 	t.Helper()
+	return ceremonyFrom(t, app, kind, cookie, "203.0.113.77", answer)
+}
+
+func ceremonyFrom(t *testing.T, app *instance, kind, cookie, remote string, answer func([]byte) []byte) (*http.Response, string) {
+	t.Helper()
 	headers := map[string]string{"Content-Type": "application/json"}
 	if cookie != "" {
 		headers["Cookie"] = cookie
 	}
 	begin := app.do(request{method: http.MethodPost, path: "/admin/passkey/" + kind + "/begin", headers: headers,
-		body: `{"name":"Testnøkkel"}`, remote: "203.0.113.77"})
+		body: `{"name":"Testnøkkel"}`, remote: remote})
 	options := body(begin)
 	if begin.StatusCode != http.StatusOK {
 		t.Fatalf("%s begin: %d %s", kind, begin.StatusCode, options)
@@ -149,7 +155,7 @@ func ceremony(t *testing.T, app *instance, kind, cookie string, answer func([]by
 		finishHeaders["Cookie"] = cookie + "; " + ceremonyCookie
 	}
 	finish := app.do(request{method: http.MethodPost, path: "/admin/passkey/" + kind + "/finish", headers: finishHeaders,
-		body: string(answer([]byte(options))), remote: "203.0.113.77"})
+		body: string(answer([]byte(options))), remote: remote})
 	return finish, ceremonyCookie
 }
 
@@ -443,5 +449,126 @@ func TestAdminPasskeysRequireUVAndRateLimitBegin(t *testing.T) {
 	}
 	if !strings.Contains(body(limited), "For mange forsøk") {
 		t.Errorf("429 response missing Norwegian message: %s", body(limited))
+	}
+}
+
+// Flooding token login (draining the global adminlogin bucket) or flooding
+// /admin/passkey/login/finish with junk requests from multiple IPv4/IPv6
+// addresses — or even from the admin's own IP without a ceremony cookie — must
+// never lock out a valid passkey login, including under ADMIN_PASSKEY_ONLY=true.
+func TestAdminPasskeyLoginNotLockedOutByFloods(t *testing.T) {
+	app := start(t, options{env: adminEnv()})
+	device := newSoftKey(t)
+	resp, _ := ceremony(t, app, "register", app.adminCookie(t), func(o []byte) []byte { return device.create(t, o) })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register finish: %d %s", resp.StatusCode, body(resp))
+	}
+
+	// 1) Drain the global adminlogin bucket (burst 20) via wrong token logins
+	// from 5 distinct client IPs, and confirm token login is globally limited.
+	for i := range 5 {
+		ip := fmt.Sprintf("198.51.100.%d", 10+i)
+		for range 5 {
+			app.do(request{
+				method:  http.MethodPost,
+				path:    "/admin",
+				remote:  ip,
+				headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+				body:    url.Values{"token": {"wrong-token"}}.Encode(),
+			})
+		}
+	}
+	tokenLimited := body(app.do(request{
+		method:  http.MethodPost,
+		path:    "/admin",
+		remote:  "198.51.100.99",
+		headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		body:    url.Values{"token": {"wrong-token"}}.Encode(),
+	}))
+	if !strings.Contains(tokenLimited, "For mange forsøk") {
+		t.Fatalf("expected global adminlogin bucket to be drained before passkey login, got: %s", tokenLimited)
+	}
+
+	// 2) Flood /admin/passkey/login/finish with junk POSTs (no ceremony cookie)
+	// from multiple IPv4 and IPv6 addresses, plus 20 junk POSTs from the admin's
+	// own IP. None should consume passkeyfinish tokens.
+	for i := range 6 {
+		ip := fmt.Sprintf("203.0.113.%d", 10+i)
+		for range 6 {
+			r := app.do(request{method: http.MethodPost, path: "/admin/passkey/login/finish",
+				headers: map[string]string{"Content-Type": "application/json"}, body: "{}", remote: ip})
+			if r.StatusCode != http.StatusBadRequest {
+				t.Fatalf("junk finish from %s: got %d, want 400", ip, r.StatusCode)
+			}
+		}
+	}
+	for subnet := range 4 {
+		ip := fmt.Sprintf("2001:db8:abcd:%x::1", subnet)
+		for range 6 {
+			r := app.do(request{method: http.MethodPost, path: "/admin/passkey/login/finish",
+				headers: map[string]string{"Content-Type": "application/json"}, body: "{}", remote: ip})
+			if r.StatusCode != http.StatusBadRequest {
+				t.Fatalf("junk finish from %s: got %d, want 400", ip, r.StatusCode)
+			}
+		}
+	}
+	const adminIP = "203.0.113.99"
+	for i := range 20 {
+		r := app.do(request{method: http.MethodPost, path: "/admin/passkey/login/finish",
+			headers: map[string]string{"Content-Type": "application/json"}, body: "{}", remote: adminIP})
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("junk finish %d from admin IP: got %d, want 400", i+1, r.StatusCode)
+		}
+	}
+
+	// Valid passkey login from that same IP (and a fresh IP) still succeeds even
+	// while adminlogin is globally drained and after 20 junk finish POSTs.
+	for _, ip := range []string{adminIP, "203.0.113.100"} {
+		resp, _ = ceremonyFrom(t, app, "login", "", ip, func(o []byte) []byte { return device.get(t, o) })
+		session, _, _ := strings.Cut(resp.Header.Get("Set-Cookie"), ";")
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(session, "kringkasting_admin=") {
+			t.Fatalf("passkey login from %s after floods: got %d %q %s, want 200 with session", ip, resp.StatusCode, session, body(resp))
+		}
+		if html := body(app.do(request{path: "/admin/innstillinger", headers: map[string]string{"Cookie": session}})); !strings.Contains(html, "Logg ut") {
+			t.Fatalf("session from %s did not authenticate dashboard", ip)
+		}
+	}
+
+	// 3) Repeat under ADMIN_PASSKEY_ONLY=true with both junk POSTs and real
+	// bad-signature failures from multiple IPv4/IPv6 addresses.
+	app.stop(t)
+	env := adminEnv()
+	env["ADMIN_PASSKEY_ONLY"] = "true"
+	strict := start(t, options{env: env, dbPath: app.dbPath})
+
+	impostor := newSoftKey(t)
+	impostor.id, impostor.userID = device.id, device.userID
+	for _, attackerIP := range []string{"203.0.113.21", "203.0.113.22", "203.0.113.23", "2001:db8:cafe:1::1", "2001:db8:cafe:2::1"} {
+		for i := range 5 {
+			r, _ := ceremonyFrom(t, strict, "login", "", attackerIP, func(o []byte) []byte { return impostor.get(t, o) })
+			if r.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("attacker %s bad assertion %d: got %d, want 401", attackerIP, i+1, r.StatusCode)
+			}
+		}
+		r, _ := ceremonyFrom(t, strict, "login", "", attackerIP, func(o []byte) []byte { return impostor.get(t, o) })
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("attacker %s 6th bad assertion: got %d, want 429", attackerIP, r.StatusCode)
+		}
+	}
+	const strictAdminIP = "203.0.113.101"
+	for i := range 20 {
+		r := strict.do(request{method: http.MethodPost, path: "/admin/passkey/login/finish",
+			headers: map[string]string{"Content-Type": "application/json"}, body: "{}", remote: strictAdminIP})
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("strict junk finish %d from admin IP: got %d, want 400", i+1, r.StatusCode)
+		}
+	}
+	resp, _ = ceremonyFrom(t, strict, "login", "", strictAdminIP, func(o []byte) []byte { return device.get(t, o) })
+	session, _, _ := strings.Cut(resp.Header.Get("Set-Cookie"), ";")
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(session, "kringkasting_admin=") {
+		t.Fatalf("ADMIN_PASSKEY_ONLY login from %s after floods: got %d %q %s, want 200 with session", strictAdminIP, resp.StatusCode, session, body(resp))
+	}
+	if html := body(strict.do(request{path: "/admin/innstillinger", headers: map[string]string{"Cookie": session}})); !strings.Contains(html, "Logg ut") {
+		t.Fatalf("ADMIN_PASSKEY_ONLY session from %s did not authenticate dashboard", strictAdminIP)
 	}
 }
