@@ -452,3 +452,333 @@ func TestConcurrentSearchesShareOneRequest(t *testing.T) {
 		t.Errorf("%d NRK requests for 10 identical searches, want 1", len(fake.Requests))
 	}
 }
+
+// A saved archive cursor returning 404 or 410 is reported as Gone so the
+// crawler can reset it, unlike a 503 outage or a 404 with no saved cursor.
+func TestEpisodePageDeadCursorIsGone(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusGone} {
+		c, _ := newClient(t, func(string, string) testutil.Reply { return testutil.Reply{Status: status} })
+		page := c.GetEpisodePage("arkiv", "/radio/catalog/podcast/arkiv/episodes?page=5&pageSize=50", map[string]bool{}, nil, nil)
+		if page == nil || !page.Gone {
+			t.Errorf("status %d with cursor: %+v, want Gone", status, page)
+		}
+		if page := c.GetEpisodePage("arkiv", "", map[string]bool{}, nil, nil); page != nil {
+			t.Errorf("status %d without cursor: %+v, want nil", status, page)
+		}
+	}
+	c, _ := newClient(t, func(string, string) testutil.Reply { return testutil.Reply{Status: http.StatusServiceUnavailable} })
+	if page := c.GetEpisodePage("arkiv", "/radio/catalog/podcast/arkiv/episodes?page=5&pageSize=50", map[string]bool{}, nil, nil); page != nil {
+		t.Errorf("503 with cursor: %+v, want nil", page)
+	}
+}
+
+// An empty listing page with no next link must be treated as transient so
+// video backfill doesn't mark Done permanently on an NRK hiccup.
+func TestListClipIDsEmptyPageIsTransient(t *testing.T) {
+	c, _ := newClient(t, func(method, url string) testutil.Reply {
+		switch {
+		case strings.Contains(url, "empty-end"):
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{}}})
+		case strings.Contains(url, "empty-with-next"):
+			return jsonReply(map[string]any{
+				"_embedded": map[string]any{"episodes": []any{}},
+				"_links":    map[string]any{"next": map[string]any{"href": "/radio/catalog/podcast/show/episodes?page=2&pageSize=50"}},
+			})
+		case strings.Contains(url, "last-page"):
+			ep := nrkEpisode("e1")
+			ep["clipId"] = "clip-1"
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{ep}}})
+		}
+		return testutil.Reply{Status: 404}
+	})
+	if _, _, ok := c.ListClipIDs("empty-end", "", nil); ok {
+		t.Error("empty first page with no next link must be transient")
+	}
+	if _, _, ok := c.ListClipIDs("show", "/radio/catalog/podcast/empty-end/episodes?page=3&pageSize=50", nil); ok {
+		t.Error("empty later page with no next link must be transient")
+	}
+	if _, next, ok := c.ListClipIDs("empty-with-next", "", nil); !ok || next == "" {
+		t.Errorf("empty page with next link: ok=%v next=%q, want ok and next", ok, next)
+	}
+	ids, next, ok := c.ListClipIDs("last-page", "", nil)
+	if !ok || next != "" || ids["e1"] != "clip-1" {
+		t.Errorf("non-empty last page: ids=%v next=%q ok=%v", ids, next, ok)
+	}
+}
+
+// Umbrella shows follow season pagination beyond the embedded first page,
+// skipping known episodes only after listing all pages, and call
+// OnIncomplete when a subsequent season page fails.
+func TestUmbrellaFollowsSeasonPagination(t *testing.T) {
+	page2Fails := false
+	c, fake := newClient(t, func(method, url string) testutil.Reply {
+		switch {
+		case strings.HasSuffix(url, "/radio/catalog/podcast/paraply/episodes"):
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{nrkEpisode("e1")}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/paraply"):
+			return jsonReply(map[string]any{
+				"seriesType": "umbrella", "type": "podcast",
+				"series": map[string]any{"id": "paraply", "titles": map[string]any{"title": "Paraply"}},
+				"_links": map[string]any{"seasons": []any{map[string]any{"href": "/radio/catalog/podcast/paraply/seasons/s1"}}},
+			})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/paraply/seasons/s1"):
+			return jsonReply(map[string]any{"titles": map[string]any{"title": "S1"}, "_embedded": map[string]any{
+				"episodes": map[string]any{
+					"_embedded": map[string]any{"episodes": []any{nrkEpisode("e1")}},
+					"_links":    map[string]any{"next": map[string]any{"href": "/radio/catalog/podcast/paraply/seasons/s1/episodes?page=2"}},
+				},
+			}})
+		case strings.Contains(url, "/seasons/s1/episodes?page=2"):
+			if page2Fails {
+				return testutil.Reply{Status: 503}
+			}
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{nrkEpisode("e2")}}})
+		case strings.Contains(url, "/playback/manifest/"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{map[string]any{"url": "https://x/e.mp3"}}}})
+		case method == "HEAD":
+			return testutil.Reply{Status: 200}
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	// skipping page 1's episode still discovers and resolves page 2's episode
+	incomplete := false
+	series, outcome := c.GetSeries("paraply", FetchOptions{
+		SkipEpisodeIDs: map[string]bool{"e1": true},
+		OnIncomplete:   func() { incomplete = true },
+	})
+	if outcome != Found || incomplete || len(series.Episodes) != 1 || series.Episodes[0].ID != "e2" {
+		t.Fatalf("umbrella page 2: outcome=%v incomplete=%v episodes=%+v", outcome, incomplete, series.Episodes)
+	}
+	if fake.Count("/playback/manifest/podcast/l_e1") != 0 {
+		t.Error("skipped episode on page 1 must not trigger a manifest lookup")
+	}
+
+	// if page 2 fails, page 1 is kept and OnIncomplete is called
+	page2Fails = true
+	c2, _ := newClient(t, fake.Handle)
+	incomplete = false
+	series, outcome = c2.GetSeries("paraply", FetchOptions{OnIncomplete: func() { incomplete = true }})
+	if outcome != Found || !incomplete || len(series.Episodes) != 1 || series.Episodes[0].ID != "e1" {
+		t.Errorf("failed season page 2: outcome=%v incomplete=%v episodes=%+v", outcome, incomplete, series.Episodes)
+	}
+}
+
+// Transient manifest failures in GetSeries and GetSeason trigger OnIncomplete
+// so the feed retries soon, while definitive manifest failures do not.
+func TestTransientManifestCallsOnIncomplete(t *testing.T) {
+	manifestStatus := http.StatusServiceUnavailable
+	handle := func(method, url string) testutil.Reply {
+		switch {
+		case strings.HasSuffix(url, "/radio/catalog/podcast/show/episodes"):
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{nrkEpisode("ok"), nrkEpisode("bad")}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/show"):
+			return jsonReply(map[string]any{"seriesType": "standard", "type": "podcast",
+				"series": map[string]any{"id": "show", "titles": map[string]any{"title": "Show"}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/paraply/seasons/s1"):
+			return jsonReply(map[string]any{"titles": map[string]any{"title": "S1"}, "_embedded": map[string]any{
+				"episodes": map[string]any{"_embedded": map[string]any{"episodes": []any{nrkEpisode("ok"), nrkEpisode("bad")}}},
+			}})
+		case strings.HasSuffix(url, "/l_bad"):
+			return testutil.Reply{Status: manifestStatus}
+		case strings.Contains(url, "/playback/manifest/"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{map[string]any{"url": "https://x/e.mp3"}}}})
+		case method == "HEAD":
+			return testutil.Reply{Status: 200}
+		}
+		return testutil.Reply{Status: 404}
+	}
+
+	c, _ := newClient(t, handle)
+	incomplete := false
+	series, outcome := c.GetSeries("show", FetchOptions{OnIncomplete: func() { incomplete = true }})
+	if outcome != Found || !incomplete || len(series.Episodes) != 1 {
+		t.Errorf("GetSeries transient manifest: outcome=%v incomplete=%v eps=%d", outcome, incomplete, len(series.Episodes))
+	}
+
+	c2, _ := newClient(t, handle)
+	incomplete = false
+	season, outcome := c2.GetSeason("paraply", "s1", FetchOptions{OnIncomplete: func() { incomplete = true }})
+	if outcome != Found || !incomplete || len(season.Episodes) != 1 {
+		t.Errorf("GetSeason transient manifest: outcome=%v incomplete=%v eps=%d", outcome, incomplete, len(season.Episodes))
+	}
+
+	// definitive 404 manifest is not incomplete
+	manifestStatus = http.StatusNotFound
+	c3, _ := newClient(t, handle)
+	incomplete = false
+	if _, outcome := c3.GetSeries("show", FetchOptions{OnIncomplete: func() { incomplete = true }}); outcome != Found || incomplete {
+		t.Errorf("GetSeries definitive 404: outcome=%v incomplete=%v, want incomplete=false", outcome, incomplete)
+	}
+	incomplete = false
+	if _, outcome := c3.GetSeason("paraply", "s1", FetchOptions{OnIncomplete: func() { incomplete = true }}); outcome != Found || incomplete {
+		t.Errorf("GetSeason definitive 404: outcome=%v incomplete=%v, want incomplete=false", outcome, incomplete)
+	}
+}
+
+// Local queue saturation and post-queue origin deadlines must not count
+// toward maxManifestFailures or mark healthy episodes as mediaGone.
+func TestLocalDeferralDoesNotBurnManifestFailures(t *testing.T) {
+	// Part 1: local queue saturation
+	gate := make(chan struct{})
+	c, fake := newClient(t, func(string, string) testutil.Reply { return testutil.Reply{Status: 200, Body: "{}"} })
+	fake.Gate = gate
+	var wg sync.WaitGroup
+	for i := range maxConcurrentUpstream + maxQueuedUpstream {
+		wg.Go(func() {
+			var v any
+			c.GetJSON(fmt.Sprintf("%s/fill-%d", API, i), &v)
+		})
+	}
+	// wait until all slots and queue entries are occupied
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.up.mu.Lock()
+		full := c.up.inFlight == maxConcurrentUpstream && len(c.up.waiters) == maxQueuedUpstream
+		c.up.mu.Unlock()
+		if full {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(gate)
+			t.Fatal("upstream queue did not saturate")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for i := range maxManifestFailures + 2 {
+		_, res := c.episodeWithDownloadLink(Episode{ID: "sat", EpisodeID: "l_sat"}, "podcast")
+		if res != mediaTransient {
+			close(gate)
+			t.Fatalf("saturation call %d: got %v, want mediaTransient", i+1, res)
+		}
+	}
+	close(gate)
+	wg.Wait()
+	c.manifestMu.Lock()
+	satFailures := c.manifestFailures["sat"]
+	c.manifestMu.Unlock()
+	if satFailures != 0 {
+		t.Errorf("saturation recorded %d manifest failures, want 0", satFailures)
+	}
+
+	// Part 2: post-queue origin retry deadline set while queued.
+	// Every in-flight request returns 429 Retry-After: 60, so recordOutcome
+	// always sets the origin deadline before defer u.release() wakes any waiter.
+	gate2 := make(chan struct{})
+	c2, fake2 := newClient(t, func(method, url string) testutil.Reply {
+		if strings.Contains(url, "/busy-") {
+			return testutil.Reply{Status: 429, Headers: map[string]string{"retry-after": "60"}}
+		}
+		return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{map[string]any{"url": "https://x/e.mp3"}}}})
+	})
+	fake2.Gate = gate2
+	var wg2 sync.WaitGroup
+	for i := range maxConcurrentUpstream {
+		path := fmt.Sprintf("%s/busy-%d", API, i)
+		wg2.Go(func() {
+			var v any
+			c2.GetJSON(path, &v)
+		})
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		c2.up.mu.Lock()
+		busy := c2.up.inFlight == maxConcurrentUpstream
+		c2.up.mu.Unlock()
+		if busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(gate2)
+			t.Fatal("in-flight slots did not fill")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// queue manifest lookups behind the in-flight requests so they pass the
+	// pre-queue allowed check and hit the post-queue origin deadline
+	results := make(chan mediaResult, maxManifestFailures+1)
+	for range maxManifestFailures + 1 {
+		wg2.Go(func() {
+			_, res := c2.episodeWithDownloadLink(Episode{ID: "queued", EpisodeID: "l_queued"}, "podcast")
+			results <- res
+		})
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		c2.up.mu.Lock()
+		queued := len(c2.up.waiters) == maxManifestFailures+1
+		c2.up.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(gate2)
+			t.Fatal("manifest lookups did not enter queue")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(gate2)
+	wg2.Wait()
+	close(results)
+	for res := range results {
+		if res != mediaTransient {
+			t.Errorf("post-queue origin deadline: got %v, want mediaTransient", res)
+		}
+	}
+	if got := fake2.Count("/playback/manifest/"); got != 0 {
+		t.Errorf("%d manifest requests reached NRK despite post-queue origin deadline", got)
+	}
+	c2.manifestMu.Lock()
+	queuedFailures := c2.manifestFailures["queued"]
+	c2.manifestMu.Unlock()
+	if queuedFailures != 0 {
+		t.Errorf("post-queue deadline recorded %d manifest failures, want 0", queuedFailures)
+	}
+}
+
+// Audio manifest selection skips DRM-encrypted assets for both progressive
+// MP3 and HLS fallback.
+func TestAudioManifestSkipsEncryptedAssets(t *testing.T) {
+	c, _ := newClient(t, func(method, url string) testutil.Reply {
+		if method == "HEAD" {
+			return testutil.Reply{Status: 200}
+		}
+		switch {
+		case strings.HasSuffix(url, "/l_enc_mp3_clear_mp3"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{
+				map[string]any{"url": "https://x/drm.mp3", "encrypted": true},
+				map[string]any{"url": "https://x/clear.mp3", "encrypted": false},
+			}}})
+		case strings.HasSuffix(url, "/l_enc_mp3_clear_hls"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{
+				map[string]any{"url": "https://x/drm.mp3", "encrypted": true},
+				map[string]any{"url": "https://x/clear.m3u8", "encrypted": false},
+			}}})
+		case strings.HasSuffix(url, "/l_enc_hls_clear_hls"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{
+				map[string]any{"url": "https://x/drm.m3u8", "encrypted": true},
+				map[string]any{"url": "https://x/clear.m3u8", "encrypted": false},
+			}}})
+		case strings.HasSuffix(url, "/l_all_enc"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{
+				map[string]any{"url": "https://x/drm.mp3", "encrypted": true},
+				map[string]any{"url": "https://x/drm.m3u8", "encrypted": true},
+			}}})
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	for id, wantURL := range map[string]string{
+		"enc_mp3_clear_mp3": "https://x/clear.mp3",
+		"enc_mp3_clear_hls": "https://x/clear.m3u8",
+		"enc_hls_clear_hls": "https://x/clear.m3u8",
+	} {
+		ep, res := c.episodeWithDownloadLink(Episode{ID: id, EpisodeID: "l_" + id}, "podcast")
+		if res != mediaOK || ep.URL != wantURL {
+			t.Errorf("%s: res=%v url=%q, want mediaOK %q", id, res, ep.URL, wantURL)
+		}
+	}
+	if _, res := c.episodeWithDownloadLink(Episode{ID: "all_enc", EpisodeID: "l_all_enc"}, "podcast"); res != mediaGone {
+		t.Errorf("all encrypted assets: got %v, want mediaGone", res)
+	}
+}

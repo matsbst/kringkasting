@@ -233,7 +233,12 @@ func insertEpisodes(tx *sql.Tx, seriesID string, episodes []Episode) error {
       date = excluded.date,
       duration_seconds = excluded.duration_seconds,
       bytes = COALESCE(excluded.bytes, episodes.bytes),
-      clip_id = COALESCE(excluded.clip_id, episodes.clip_id)`)
+      clip_id = COALESCE(NULLIF(excluded.clip_id, ''), episodes.clip_id),
+      video_next_check_at = CASE
+        WHEN excluded.clip_id IS NOT NULL AND excluded.clip_id != '' AND episodes.clip_id IS NOT excluded.clip_id
+        THEN NULL
+        ELSE episodes.video_next_check_at
+      END`)
 	if err != nil {
 		return err
 	}
@@ -457,8 +462,9 @@ func (s *Store) DeleteSeriesByID(seriesID string) {
 				return err
 			}
 		}
-		if _, err := tx.Exec("DELETE FROM app_state WHERE key IN (?, ?, ?)",
-			"refresh-progress:"+seriesID, "retry:refresh:"+seriesID, "retry:backlog:"+seriesID); err != nil {
+		if _, err := tx.Exec("DELETE FROM app_state WHERE key IN (?, ?, ?, ?, ?)",
+			"refresh-progress:"+seriesID, "retry:refresh:"+seriesID, "retry:backlog:"+seriesID,
+			"video-backfill:"+seriesID, "retry:video-backfill:"+seriesID); err != nil {
 			return err
 		}
 		// cached chapters and their retry deadlines, by key range (";"

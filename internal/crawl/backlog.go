@@ -190,6 +190,7 @@ func (c *Crawler) crawl(feedID string) {
 	if series.BacklogCursor != nil {
 		cursor = *series.BacklogCursor
 	}
+	resetCursor := false
 
 	for range maxPagesPerRun {
 		skip, err := c.store.ReadEpisodeIDs(feedID)
@@ -209,6 +210,24 @@ func (c *Crawler) crawl(feedID string) {
 			c.recordEvent(feedID + ": pauset – NRK utilgjengelig")
 			c.retry.Defer("backlog:"+feedID, 0)
 			return
+		}
+		if page.Gone {
+			if !c.store.HasSeries(feedID) {
+				return
+			}
+			if resetCursor {
+				log.Printf("Backlog crawl for %s paused: cursor %s is gone after reset", feedID, cursor)
+				c.pause(feedID, "NRK utilgjengelig")
+				return
+			}
+			// dead cursor (or show moved catalogs): clear the saved cursor
+			// and restart from page 1 instead of retrying a 404/410 forever
+			log.Printf("Backlog crawl for %s: cursor %s is gone, restarting from start", feedID, cursor)
+			c.recordEvent(feedID + ": markør utløpt – starter på nytt")
+			c.store.SetBacklogState(feedID, nil, false)
+			cursor = ""
+			resetCursor = true
+			continue
 		}
 
 		if !c.store.HasSeries(feedID) {

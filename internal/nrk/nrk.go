@@ -128,8 +128,9 @@ type FetchOptions struct {
 	// OnClipIDs is told the NRK clip reference of every listed episode,
 	// including ones skipped as already stored (episode id → clip id).
 	OnClipIDs func(map[string]string)
-	// OnIncomplete is told when part of the listing couldn't be fetched
-	// (an umbrella show's season), so the caller can retry soon.
+	// OnIncomplete is told when part of the listing (an umbrella show's
+	// season) or some episode manifests failed transiently, so the caller
+	// can retry soon.
 	OnIncomplete func()
 }
 
@@ -266,28 +267,33 @@ func (c *Client) episodeWithDownloadLink(e Episode, kind string) (episodeWithMed
 		endpoint = "program"
 	}
 	manifestURL := API + "/playback/manifest/" + endpoint + "/" + e.EpisodeID
-	// waiting for a retry deadline isn't a failure of this episode
-	if !c.up.allowed("GET", manifestURL) {
+	var m manifest
+	status, ok, attempted := c.up.getJSONAttempt(manifestURL, &m)
+	if !attempted {
+		// local deferral (retry deadline, saturated queue, or shutdown)
+		// isn't a failure of this episode
 		return episodeWithMedia{}, mediaTransient
 	}
-	var m manifest
-	status, _ := c.up.getJSON(manifestURL, &m)
 
-	// prefer a progressive download (MP3) over an HLS stream: some radio
-	// programs offer both, and only the file works as a podcast enclosure
+	// prefer an unencrypted progressive download (MP3) over an HLS stream:
+	// some radio programs offer both, and only the file works as a podcast
+	// enclosure; encrypted (DRM) assets can't be played by podcast apps
 	url := ""
 	if m.Playable != nil {
 		for _, asset := range m.Playable.Assets {
-			if asset != nil && asset.URL != "" && !IsHLS(asset.URL) {
+			if asset == nil || asset.URL == "" || asset.Encrypted {
+				continue
+			}
+			if !IsHLS(asset.URL) {
 				url = asset.URL
 				break
 			}
-		}
-		if url == "" && len(m.Playable.Assets) > 0 && m.Playable.Assets[0] != nil {
-			url = m.Playable.Assets[0].URL
+			if url == "" {
+				url = asset.URL
+			}
 		}
 	}
-	if status == http.StatusOK && url != "" {
+	if status == http.StatusOK && ok && url != "" {
 		var bytes *int64
 		// HLS playlists have no meaningful file size; only HEAD real files
 		if !IsHLS(url) {
@@ -412,11 +418,44 @@ func (c *Client) GetSeries(seriesID string, opts FetchOptions) (*store.Series, O
 	return nil, NotFound
 }
 
+const maxSeasonPages = 30
+
+// seasonEpisodes collects the embedded first page of a season and follows
+// pagination so seasons with more than 20 episodes aren't silently truncated.
+// complete is false if a subsequent page failed to fetch.
+func (c *Client) seasonEpisodes(body *seasonResponse) (episodes []Episode, complete bool) {
+	if body.Embedded.Episodes == nil {
+		return nil, true
+	}
+	episodes = append(episodes, body.Embedded.Episodes.Embedded.Episodes...)
+	next := ""
+	if body.Embedded.Episodes.Links.Next != nil {
+		next = body.Embedded.Episodes.Links.Next.Href
+	}
+	for p := 0; p < maxSeasonPages && next != ""; p++ {
+		href := next
+		if !strings.HasPrefix(href, "/") {
+			href = "/" + href
+		}
+		var nextPage episodesPage
+		if status, ok := c.up.getJSON(API+href, &nextPage); status != http.StatusOK || !ok {
+			return episodes, false
+		}
+		episodes = append(episodes, nextPage.Embedded.Episodes...)
+		next = ""
+		if nextPage.Links.Next != nil {
+			next = nextPage.Links.Next.Href
+		}
+	}
+	return episodes, true
+}
+
 // extractEpisodes resolves download links for a series' episodes. Umbrella
-// shows list their episodes per season (first page of each season).
+// shows list their episodes per season (following season pagination).
 // Non-playable episodes are dropped and reported, not fatal.
 func (c *Client) extractEpisodes(series *seriesResponse, page *episodesPage, opts FetchOptions) []episodeWithMedia {
 	var candidates []Episode
+	incomplete := false
 	if series.SeriesType == "umbrella" {
 		type seasonResult struct {
 			episodes []Episode
@@ -429,22 +468,22 @@ func (c *Client) extractEpisodes(series *seriesResponse, page *episodesPage, opt
 				// a season that is gone (404) is nothing to retry
 				return seasonResult{failed: status != http.StatusNotFound}
 			}
-			return seasonResult{episodes: body.Embedded.Episodes.Embedded.Episodes}
+			eps, complete := c.seasonEpisodes(&body)
+			return seasonResult{episodes: eps, failed: !complete}
 		})
-		incomplete := false
 		for _, s := range seasons {
 			candidates = append(candidates, s.episodes...)
 			incomplete = incomplete || s.failed
-		}
-		if incomplete && opts.OnIncomplete != nil {
-			opts.OnIncomplete()
 		}
 	} else {
 		candidates = page.Embedded.Episodes
 	}
 	reportClipIDs(opts.OnClipIDs, candidates)
 	fresh := filterSkipped(candidates, opts.SkipEpisodeIDs)
-	episodes, _ := collect(fresh, c.resolveAll(fresh, fetchConcurrency, series.Type), opts.OnEpisodeFailure)
+	episodes, transient := collect(fresh, c.resolveAll(fresh, fetchConcurrency, series.Type), opts.OnEpisodeFailure)
+	if (incomplete || transient > 0) && opts.OnIncomplete != nil {
+		opts.OnIncomplete()
+	}
 	return episodes
 }
 
@@ -464,32 +503,21 @@ func (c *Client) GetSeason(seriesID, seasonID string, opts FetchOptions) (*store
 
 		// the embedded list is the first page; follow pagination so long
 		// seasons aren't silently truncated
-		var candidates []Episode
-		next := ""
-		if body.Embedded.Episodes != nil {
-			candidates = body.Embedded.Episodes.Embedded.Episodes
-			if body.Embedded.Episodes.Links.Next != nil {
-				next = body.Embedded.Episodes.Links.Next.Href
-			}
-		}
-		for p := 0; p < 30 && next != ""; p++ {
-			var nextPage episodesPage
-			if status, ok := c.up.getJSON(API+next, &nextPage); status != http.StatusOK || !ok {
-				// a partial listing would silently lose the tail; retry later
-				return nil, Unavailable
-			}
-			candidates = append(candidates, nextPage.Embedded.Episodes...)
-			next = ""
-			if nextPage.Links.Next != nil {
-				next = nextPage.Links.Next.Href
-			}
+		candidates, complete := c.seasonEpisodes(&body)
+		if !complete {
+			// a partial listing would silently lose the tail; retry later
+			return nil, Unavailable
 		}
 
 		episodes := []episodeWithMedia{}
 		if !opts.MetadataOnly {
 			reportClipIDs(opts.OnClipIDs, candidates)
 			fresh := filterSkipped(candidates, opts.SkipEpisodeIDs)
-			episodes, _ = collect(fresh, c.resolveAll(fresh, fetchConcurrency, string(kind)), opts.OnEpisodeFailure)
+			var transientManifests int
+			episodes, transientManifests = collect(fresh, c.resolveAll(fresh, fetchConcurrency, string(kind)), opts.OnEpisodeFailure)
+			if transientManifests > 0 && opts.OnIncomplete != nil {
+				opts.OnIncomplete()
+			}
 		}
 		feedID := feedid.Season(seriesID, seasonID)
 		k := kind
@@ -613,6 +641,9 @@ type EpisodePage struct {
 	// ClipIDs are the clip references of every listed episode (episode id →
 	// clip id), skipped ones included.
 	ClipIDs map[string]string
+	// Gone: NRK answered 404 or 410 for a saved cursor. The cursor is dead
+	// (or the series moved to the other catalog) and must be reset.
+	Gone bool
 }
 
 // GetEpisodePage fetches one page of a feed's archive, resolving download
@@ -621,8 +652,11 @@ type EpisodePage struct {
 // the page could not be fetched; retry later from the same cursor.
 func (c *Client) GetEpisodePage(feedID, cursorHref string, skip map[string]bool, onFailure OnEpisodeFailure,
 	kind *store.CatalogKind) *EpisodePage {
-	body, href, ok := c.listPage(feedID, cursorHref, kind)
+	body, href, status, ok := c.listPage(feedID, cursorHref, kind)
 	if !ok {
+		if cursorHref != "" && (status == http.StatusNotFound || status == http.StatusGone) {
+			return &EpisodePage{Gone: true}
+		}
 		return nil
 	}
 	// a later page that is empty and ends the listing is more likely a
@@ -655,8 +689,14 @@ func (c *Client) GetEpisodePage(feedID, cursorHref string, skip map[string]bool,
 // clip references on it, with no playback lookups (one request). ok is
 // false when the page could not be fetched.
 func (c *Client) ListClipIDs(feedID, cursorHref string, kind *store.CatalogKind) (clipIDsByEpisode map[string]string, next string, ok bool) {
-	body, _, ok := c.listPage(feedID, cursorHref, kind)
+	body, _, _, ok := c.listPage(feedID, cursorHref, kind)
 	if !ok {
+		return nil, "", false
+	}
+	// an empty listing page with no next link is more likely a hiccup than
+	// the true end: completing on it would stop clip backfill for good
+	if len(body.Embedded.Episodes) == 0 && body.Links.Next == nil {
+		log.Printf("Empty archive page for %s at %s", feedID, cursorHref)
 		return nil, "", false
 	}
 	if body.Links.Next != nil {
@@ -667,15 +707,15 @@ func (c *Client) ListClipIDs(feedID, cursorHref string, kind *store.CatalogKind)
 
 // listPage fetches one archive listing page. An empty cursor starts from
 // the first page, trying both catalogs; href is the page actually used.
-func (c *Client) listPage(feedID, cursorHref string, kind *store.CatalogKind) (body episodesPage, href string, ok bool) {
+func (c *Client) listPage(feedID, cursorHref string, kind *store.CatalogKind) (body episodesPage, href string, status int, ok bool) {
 	ref := feedid.Parse(feedID)
 	href = cursorHref
 	if href != "" {
 		if !strings.HasPrefix(href, "/") {
 			href = "/" + href
 		}
-		_, ok = c.up.getJSON(API+href, &body)
-		return body, cursorHref, ok
+		status, ok = c.up.getJSON(API+href, &body)
+		return body, cursorHref, status, ok
 	}
 	for _, k := range catalogOrder(kind) {
 		// season feeds have their own paged listing under the parent series
@@ -685,11 +725,11 @@ func (c *Client) listPage(feedID, cursorHref string, kind *store.CatalogKind) (b
 			href = "/radio/catalog/" + string(k) + "/" + ref.SeriesID + "/episodes?page=1&pageSize=50"
 		}
 		body = episodesPage{}
-		if _, ok = c.up.getJSON(API+href, &body); ok {
-			return body, href, true
+		if status, ok = c.up.getJSON(API+href, &body); ok {
+			return body, href, status, true
 		}
 	}
-	return body, href, false
+	return body, href, status, false
 }
 
 // Search searches NRK's series. An empty slice is a confirmed "no

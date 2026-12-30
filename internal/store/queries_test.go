@@ -251,25 +251,94 @@ func TestVideosDueSkipsWaitingClips(t *testing.T) {
 	}
 }
 
-// Deleting a feed takes its cached chapters along, and a crawl racing the
-// delete can't leave episodes behind without a series.
+// Deleting a feed takes its cached chapters and backfill state along, and
+// a crawl racing the delete can't leave episodes behind without a series.
 func TestDeleteSeriesLeavesNothingBehind(t *testing.T) {
 	s, _ := testutil.OpenStore(t)
 	s.WriteSeries(series("show", episode("a", time.Now())))
 	s.WriteState("chapters:show:l_a", map[string]int{"status": 200})
 	s.WriteState("retry:chapters:show:l_a", map[string]int{"attempts": 1})
 	s.WriteState("chapters:showx:l_a", map[string]int{"status": 200})
+	s.WriteState("video-backfill:show", map[string]any{"cursor": "/p2", "done": false})
+	s.WriteState("retry:video-backfill:show", map[string]int{"attempts": 1})
+	s.WriteState("video-backfill:showx", map[string]any{"cursor": "/p2", "done": false})
+	s.WriteState("retry:video-backfill:showx", map[string]int{"attempts": 1})
 	s.DeleteSeriesByID("show")
-	if s.HasState("chapters:show:l_a") || s.HasState("retry:chapters:show:l_a") {
-		t.Error("the feed's chapters must be deleted with it")
+	for _, gone := range []string{
+		"chapters:show:l_a", "retry:chapters:show:l_a",
+		"video-backfill:show", "retry:video-backfill:show",
+	} {
+		if s.HasState(gone) {
+			t.Errorf("%s must be deleted with the feed", gone)
+		}
 	}
-	if !s.HasState("chapters:showx:l_a") {
-		t.Error("another feed's chapters were deleted")
+	for _, kept := range []string{
+		"chapters:showx:l_a", "video-backfill:showx", "retry:video-backfill:showx",
+	} {
+		if !s.HasState(kept) {
+			t.Errorf("another feed's state %s was deleted", kept)
+		}
 	}
 	if s.AddEpisodes("show", []store.Episode{episode("late", time.Now())}) {
 		t.Error("episodes added to a deleted series")
 	}
 	if ids, _ := s.ReadEpisodeIDs("show"); len(ids) != 0 {
 		t.Errorf("orphan episodes: %v", ids)
+	}
+}
+
+// Changing an episode's clip_id resets video_next_check_at so the video
+// worker re-resolves the new clip promptly, while unchanged or absent
+// clip_ids leave the schedule alone.
+func TestClipIDChangeResetsVideoNextCheckAt(t *testing.T) {
+	s, _ := testutil.OpenStore(t)
+	now := time.Now()
+	ep := episode("e1", now)
+	ep.ClipID = ptr("clip-1")
+	s.WriteSeries(series("v", ep))
+
+	future := now.Add(30 * day)
+	s.SetVideo("v", "e1", ptr("https://x/old.m3u8"), future)
+	if due, err := s.VideosDue("v", 10); err != nil || len(due) != 0 {
+		t.Fatalf("after SetVideo: due=%+v err=%v, want none", due, err)
+	}
+
+	// SetClipIDs with the same clip_id keeps the future check time
+	s.SetClipIDs("v", map[string]string{"e1": "clip-1"})
+	if due, err := s.VideosDue("v", 10); err != nil || len(due) != 0 {
+		t.Fatalf("unchanged SetClipIDs: due=%+v err=%v, want none", due, err)
+	}
+
+	// SetClipIDs with a new clip_id clears video_next_check_at so it is due now
+	s.SetClipIDs("v", map[string]string{"e1": "clip-2"})
+	due, err := s.VideosDue("v", 10)
+	if err != nil || len(due) != 1 || due[0].ClipID != "clip-2" {
+		t.Fatalf("changed SetClipIDs: due=%+v err=%v, want e1 with clip-2", due, err)
+	}
+	if due[0].VideoURL == nil || *due[0].VideoURL != "https://x/old.m3u8" {
+		t.Errorf("existing video_url should remain until re-resolved: %v", due[0].VideoURL)
+	}
+
+	// re-schedule in the future, then test upsert path (insertEpisodes)
+	s.SetVideo("v", "e1", ptr("https://x/v2.m3u8"), future)
+	// nil clip_id in upsert keeps existing clip_id and future check
+	s.AddEpisodes("v", []store.Episode{episode("e1", now)})
+	if due, err := s.VideosDue("v", 10); err != nil || len(due) != 0 {
+		t.Fatalf("upsert with nil clip_id: due=%+v err=%v, want none", due, err)
+	}
+	// unchanged clip_id in upsert keeps future check
+	epSame := episode("e1", now)
+	epSame.ClipID = ptr("clip-2")
+	s.AddEpisodes("v", []store.Episode{epSame})
+	if due, err := s.VideosDue("v", 10); err != nil || len(due) != 0 {
+		t.Fatalf("upsert with unchanged clip_id: due=%+v err=%v, want none", due, err)
+	}
+	// changed clip_id in upsert clears video_next_check_at
+	epNew := episode("e1", now)
+	epNew.ClipID = ptr("clip-3")
+	s.AddEpisodes("v", []store.Episode{epNew})
+	due, err = s.VideosDue("v", 10)
+	if err != nil || len(due) != 1 || due[0].ClipID != "clip-3" {
+		t.Fatalf("upsert with changed clip_id: due=%+v err=%v, want e1 with clip-3", due, err)
 	}
 }

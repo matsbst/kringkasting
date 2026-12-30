@@ -24,19 +24,24 @@ type VideoCandidate struct {
 }
 
 // SetClipIDs records NRK clip references seen in catalog listings for
-// episodes already stored (new episodes get theirs when inserted).
+// episodes already stored (new episodes get theirs when inserted). When
+// an episode's clip reference changes, its next video check is cleared so
+// the video worker re-resolves the new clip promptly.
 func (s *Store) SetClipIDs(seriesID string, clipIDs map[string]string) {
 	if len(clipIDs) == 0 {
 		return
 	}
 	err := s.tx(func(tx *sql.Tx) error {
-		stmt, err := tx.Prepare(`UPDATE episodes SET clip_id = ?
+		stmt, err := tx.Prepare(`UPDATE episodes SET clip_id = ?, video_next_check_at = NULL
 			WHERE series_id = ? AND id = ? AND (clip_id IS NULL OR clip_id != ?)`)
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
 		for episodeID, clipID := range clipIDs {
+			if clipID == "" {
+				continue
+			}
 			if _, err := stmt.Exec(clipID, seriesID, episodeID, clipID); err != nil {
 				return err
 			}

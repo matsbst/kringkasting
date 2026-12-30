@@ -87,7 +87,8 @@ type seasonResponse struct {
 type manifest struct {
 	Playable *struct {
 		Assets []*struct {
-			URL string `json:"url"`
+			URL       string `json:"url"`
+			Encrypted bool   `json:"encrypted"`
 		} `json:"assets"`
 	} `json:"playable"`
 }
