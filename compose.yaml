@@ -2,6 +2,8 @@ services:
   kringkasting:
     image: ghcr.io/matsbst/kringkasting:latest
     restart: unless-stopped
+    # matches cmd/kringkasting/main.go: 10s HTTP + 10s close + 5s headroom
+    stop_grace_period: 25s
     ports:
       - "8000:8000"
     volumes:

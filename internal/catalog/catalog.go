@@ -5,6 +5,7 @@
 package catalog
 
 import (
+	"context"
 	"log"
 	"sync"
 	"time"
@@ -50,6 +51,7 @@ type page struct {
 }
 
 type Catalog struct {
+	ctx   context.Context // owned by the process, never a request
 	store *store.Store
 	nrk   *nrk.Client
 	retry *retry.Retry
@@ -58,10 +60,27 @@ type Catalog struct {
 	cache    *state
 	restored bool
 	loading  bool
+	idle     chan struct{} // closed when no background load is running
 }
 
-func New(s *store.Store, client *nrk.Client, r *retry.Retry) *Catalog {
-	return &Catalog{store: s, nrk: client, retry: r}
+// New returns a catalog whose background refreshes stop when ctx is cancelled.
+func New(ctx context.Context, s *store.Store, client *nrk.Client, r *retry.Retry) *Catalog {
+	idle := make(chan struct{})
+	close(idle)
+	return &Catalog{ctx: ctx, store: s, nrk: client, retry: r, idle: idle}
+}
+
+// WaitIdle blocks until any in-flight catalog refresh finishes (tests, shutdown).
+func (c *Catalog) WaitIdle(ctx context.Context) error {
+	c.mu.Lock()
+	idle := c.idle
+	c.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *Catalog) restore() {
@@ -78,16 +97,21 @@ func (c *Catalog) restore() {
 // is missing or stale. Callers hold c.mu.
 func (c *Catalog) ensureFresh() {
 	c.restore()
-	if (c.cache == nil || c.cache.Expires < clock.NowMs()) && !c.loading && c.retry.Can(stateKey) {
+	if (c.cache == nil || c.cache.Expires < clock.NowMs()) && !c.loading && c.ctx.Err() == nil && c.retry.Can(stateKey) {
 		c.loading = true
+		idle := make(chan struct{})
+		c.idle = idle
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					c.retry.Defer(stateKey, 0)
+					if c.ctx.Err() == nil {
+						c.retry.Defer(stateKey, 0)
+					}
 					log.Printf("Catalog load failed: %v", r)
 				}
 				c.mu.Lock()
 				c.loading = false
+				close(idle)
 				c.mu.Unlock()
 			}()
 			c.load()
@@ -100,10 +124,15 @@ func (c *Catalog) load() {
 	seen := map[string]bool{}
 	href := "/radio/search/categories/podcast?take=100"
 	for p := 0; p < maxPages && href != ""; p++ {
+		if c.ctx.Err() != nil {
+			return
+		}
 		var body page
 		if _, ok := c.nrk.GetJSON(nrk.API+href, &body); !ok {
 			// keep the previous complete catalog; retry later
-			c.retry.Defer(stateKey, 0)
+			if c.ctx.Err() == nil {
+				c.retry.Defer(stateKey, 0)
+			}
 			return
 		}
 		for _, item := range body.Series {
@@ -130,6 +159,9 @@ func (c *Catalog) load() {
 		if body.Links != nil && body.Links.NextPage != nil {
 			href = body.Links.NextPage.Href
 		}
+	}
+	if c.ctx.Err() != nil {
+		return
 	}
 	if href != "" || len(entries) == 0 {
 		c.retry.Defer(stateKey, 0)

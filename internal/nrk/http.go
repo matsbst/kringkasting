@@ -149,6 +149,9 @@ func (u *upstream) getJSONAttempt(rawURL string, dst any) (status int, ok bool, 
 	}
 	// counted once: as its status when usable, as a failure when not
 	if err := json.NewDecoder(body).Decode(dst); err != nil {
+		if u.ctx.Err() != nil {
+			return 0, false, false
+		}
 		log.Printf("GET %s failed: %v", rawURL, err)
 		u.stats.RecordUpstreamRequest(rawURL, "GET", 0)
 		u.retry.Defer("GET:"+rawURL, 0)

@@ -171,17 +171,22 @@ func (w *Worker) checkDue(feedID string) {
 			}
 		})
 	}
+send:
 	for _, candidate := range due {
-		if w.ctx.Err() != nil {
-			break
+		select {
+		case work <- candidate:
+		case <-w.ctx.Done():
+			break send
 		}
-		work <- candidate
 	}
 	close(work)
 	wg.Wait()
 }
 
 func (w *Worker) check(c store.VideoCandidate) {
+	if w.ctx.Err() != nil {
+		return
+	}
 	// a podcast and its season feed share episodes: reuse a fresh result
 	if url, next, ok := w.store.KnownVideo(c.ClipID, clock.Now()); ok {
 		w.store.SetVideo(c.SeriesID, c.EpisodeID, url, next)
@@ -195,7 +200,9 @@ func (w *Worker) check(c store.VideoCandidate) {
 	switch {
 	case outcome == nrk.Unavailable:
 		// transient: keep what we have, try again after the retry deadline
-		w.retry.Defer(key, 0)
+		if w.ctx.Err() == nil {
+			w.retry.Defer(key, 0)
+		}
 	case outcome == nrk.Found && Matches(video.DurationSeconds, c.DurationInSeconds):
 		url := video.URL
 		w.store.SetVideo(c.SeriesID, c.EpisodeID, &url, clock.Now().Add(recheckFound))
@@ -263,7 +270,9 @@ func (w *Worker) backfillClipIDs(feedID string) {
 	}
 	clipIDs, next, ok := w.nrk.ListClipIDs(feedID, progress.Cursor, w.store.CatalogKindOf(feedID))
 	if !ok {
-		w.retry.Defer(key, 0)
+		if w.ctx.Err() == nil {
+			w.retry.Defer(key, 0)
+		}
 		return
 	}
 	w.store.SetClipIDs(feedID, clipIDs)
