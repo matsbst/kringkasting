@@ -13,7 +13,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -25,14 +27,18 @@ import (
 	"github.com/matsbst/kringkasting/internal/clock"
 )
 
-const reportTimeout = 5 * time.Second
+const (
+	reportTimeout     = 5 * time.Second
+	maxConcurrentSend = 8
+	maxScrubBytes     = 2000
+)
 
 type dsn struct{ endpoint, publicKey string }
 
 // parseDSN parses https://<publicKey>@<host>[/<pathPrefix>]/<projectId>.
 func parseDSN(raw string) *dsn {
 	u, err := url.Parse(raw)
-	if err != nil || u.User == nil || u.User.Username() == "" || u.Host == "" {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User == nil || u.User.Username() == "" || u.Hostname() == "" {
 		return nil
 	}
 	var segments []string
@@ -56,15 +62,31 @@ func parseDSN(raw string) *dsn {
 	}
 }
 
-var urlWithQuery = regexp.MustCompile(`(https?://[^\s?#]+)[?#]\S*`)
+var (
+	urlWithUserinfo = regexp.MustCompile(`(?i)(https?://)[^/?#\s"'<>]+@`)
+	urlWithQuery    = regexp.MustCompile(`(?i)(https?://[^\s?#]+)[?#]\S*`)
+)
 
-// scrub strips query strings and fragments from URLs in reported text.
+// scrub strips URL userinfo, query strings, and fragments from reported text,
+// and truncates to at most maxScrubBytes at a valid UTF-8 rune boundary.
 func scrub(text string) string {
+	text = urlWithUserinfo.ReplaceAllString(text, "$1")
 	text = urlWithQuery.ReplaceAllString(text, "$1")
-	if len(text) > 2000 {
-		text = text[:2000]
+	return truncateUTF8(text, maxScrubBytes)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	return text
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }
 
 // ValidDSN reports whether raw is a DSN the reporter can send to.
@@ -76,11 +98,17 @@ type Reporter struct {
 	release     string
 	environment string
 	client      *http.Client
+	sem         chan struct{}
 }
 
 // New returns a reporter; with an empty or unparseable DSN it does nothing.
 func New(rawDSN, release string, production bool) *Reporter {
-	r := &Reporter{release: release, environment: "development", client: &http.Client{Timeout: reportTimeout}}
+	r := &Reporter{
+		release:     release,
+		environment: "development",
+		client:      &http.Client{Timeout: reportTimeout},
+		sem:         make(chan struct{}, maxConcurrentSend),
+	}
 	if production {
 		r.environment = "production"
 	}
@@ -116,9 +144,20 @@ func (r *Reporter) Capture(err error, tags map[string]string) {
 	if target == nil {
 		return
 	}
+	if r.sem != nil {
+		select {
+		case r.sem <- struct{}{}:
+		default:
+			return
+		}
+	}
 	frames := stack(3)
+	clonedTags := maps.Clone(tags)
 	go func() {
-		if sendErr := r.send(target, err, tags, frames); sendErr != nil {
+		if r.sem != nil {
+			defer func() { <-r.sem }()
+		}
+		if sendErr := r.send(target, err, clonedTags, frames); sendErr != nil {
 			log.Printf("Error reporting failed: %v", sendErr)
 		}
 	}()
@@ -161,15 +200,26 @@ func (r *Reporter) send(target *dsn, err error, tags map[string]string, frames [
 		}}},
 		"tags": tags,
 	}
-	body, _ := json.Marshal(event)
+	body, marshalErr := json.Marshal(event)
+	if marshalErr != nil {
+		return fmt.Errorf("marshal report event: %w", marshalErr)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), reportTimeout)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, target.endpoint, bytes.NewReader(body))
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, target.endpoint, bytes.NewReader(body))
+	if reqErr != nil {
+		return fmt.Errorf("build report request: %w", reqErr)
+	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-sentry-auth", "Sentry sentry_version=7, sentry_client=kringkasting/1.0, sentry_key="+target.publicKey)
-	resp, err := r.client.Do(req)
-	if err != nil {
-		return err
+	resp, doErr := r.client.Do(req)
+	if doErr != nil {
+		return doErr
 	}
-	return resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	closeErr := resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("report endpoint returned HTTP %d", resp.StatusCode)
+	}
+	return closeErr
 }
