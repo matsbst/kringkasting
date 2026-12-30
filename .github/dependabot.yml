@@ -15,6 +15,11 @@ updates:
       go-minor-and-patch:
         patterns: ["*"]
         update-types: [minor, patch]
+    # Keep modernc.org/libc and modernc.org/memory at the versions pinned by
+    # modernc.org/sqlite; updating them ahead of sqlite is unsupported upstream.
+    ignore:
+      - dependency-name: "modernc.org/libc"
+      - dependency-name: "modernc.org/memory"
 
   # the Go builder and Alpine runtime images in the Dockerfile, together
   - package-ecosystem: docker
