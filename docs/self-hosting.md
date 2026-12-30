@@ -102,7 +102,7 @@ All configuration is via environment variables (see [`.env.example`](../.env.exa
 | `CLOUDRON_APP_ORIGIN`            | Set automatically on Cloudron; used as `APP_ORIGIN` if the latter is unset.                                                                                                                    |
 | `GOMEMLIMIT`                     | Optional. Soft memory limit for the Go runtime; the image defaults to `256MiB`. Raise it if you give the container more memory and follow very many large archives.                           |
 
-With the supplied Compose file, set `APP_ORIGIN`, `ADMIN_TOKEN`, `SENTRY_DSN` and the Umami settings in `.env`. To override `KRINGKASTING_DB_PATH` or `GOMEMLIMIT`, also add the variable to the service's `environment` section in `compose.yaml`; placing it in `.env` alone does not pass it into the container.
+With the supplied Compose file, set `APP_ORIGIN`, `ADMIN_TOKEN`, `ADMIN_PASSKEY_ONLY`, `SENTRY_DSN` and the Umami settings in `.env`. To override `KRINGKASTING_DB_PATH` or `GOMEMLIMIT`, also add the variable to the service's `environment` section in `compose.yaml`; placing it in `.env` alone does not pass it into the container.
 
 To enable the optional admin dashboard, set a long random `ADMIN_TOKEN` and open `/admin`. Leave it unset to keep the dashboard disabled.
 

@@ -195,15 +195,26 @@ func TestAdminPasskeys(t *testing.T) {
 		t.Errorf("a wrong signature: %d %q", resp.StatusCode, resp.Header.Get("Set-Cookie"))
 	}
 
-	// ADMIN_PASSKEY_ONLY: the right token no longer signs in
+	// ADMIN_PASSKEY_ONLY: token login is off for both wrong and real tokens
+	// (identical response, so posting a candidate token cannot verify it).
 	app.stop(t)
 	env := adminEnv()
 	env["ADMIN_PASSKEY_ONLY"] = "true"
 	strict := start(t, options{env: env, dbPath: app.dbPath})
+	wrong := strict.do(request{method: http.MethodPost, path: "/admin", remote: "203.0.113.78",
+		headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, body: url.Values{"token": {"wrong-token"}}.Encode()})
+	wrongHTML := body(wrong)
 	login := strict.do(request{method: http.MethodPost, path: "/admin", remote: "203.0.113.78",
 		headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, body: url.Values{"token": {adminToken}}.Encode()})
-	if html := body(login); login.StatusCode == http.StatusSeeOther || !strings.Contains(html, "Innlogging med token er slått av") {
+	rightHTML := body(login)
+	if wrong.StatusCode != http.StatusOK || !strings.Contains(wrongHTML, "Innlogging med token er slått av") || strings.Contains(wrongHTML, "Feil token") {
+		t.Fatalf("wrong token login with ADMIN_PASSKEY_ONLY: %d", wrong.StatusCode)
+	}
+	if login.StatusCode != http.StatusOK || !strings.Contains(rightHTML, "Innlogging med token er slått av") || strings.Contains(rightHTML, "Feil token") {
 		t.Fatalf("token login with ADMIN_PASSKEY_ONLY: %d", login.StatusCode)
+	}
+	if wrongHTML != rightHTML {
+		t.Error("ADMIN_PASSKEY_ONLY must return the same response for wrong and real tokens")
 	}
 	if page := body(strict.do(request{path: "/admin"})); strings.Contains(page, `name="token"`) {
 		t.Error("the token field must be gone with ADMIN_PASSKEY_ONLY")
