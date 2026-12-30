@@ -112,6 +112,7 @@ func (s *Server) adminPage(w http.ResponseWriter, r *http.Request, view adminVie
 	data := s.page(r, title)
 	data.Robots = "noindex"
 	data.AdminPage = true
+	data.Umami = nil
 	data.Admin = view
 	s.render(w, r, http.StatusOK, "admin", data)
 }

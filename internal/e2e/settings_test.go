@@ -121,3 +121,86 @@ func TestAdminIntegrationsFromEnvironment(t *testing.T) {
 		t.Error("the environment's Umami must stay in effect")
 	}
 }
+
+// Umami analytics run on public pages only: /admin (login and authenticated
+// tabs) never injects the Umami script or permits its origin in CSP, while
+// /admin/innstillinger still displays the configured values.
+func TestAdminSuppressesUmami(t *testing.T) {
+	check := func(t *testing.T, app *instance, src, id, origin, host string) {
+		t.Helper()
+		scriptTag := `<script defer src="` + src + `" data-website-id="` + id + `">`
+
+		home := app.do(request{path: "/"})
+		if html := body(home); !strings.Contains(html, scriptTag) {
+			t.Errorf("/: missing Umami script tag %q", scriptTag)
+		}
+		if csp := home.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self' "+origin+"; connect-src 'self' "+origin+";") {
+			t.Errorf("/: CSP does not allow Umami origin: %s", csp)
+		}
+
+		// Unauthenticated login page on /admin
+		login := app.do(request{path: "/admin"})
+		if login.StatusCode != http.StatusOK {
+			t.Fatalf("/admin (logged out): status %d", login.StatusCode)
+		}
+		if html := body(login); strings.Contains(html, scriptTag) || strings.Contains(html, host) || strings.Contains(html, "data-website-id") {
+			t.Errorf("/admin (logged out): must not include Umami script or host")
+		}
+		if csp := login.Header.Get("Content-Security-Policy"); strings.Contains(csp, host) || !strings.Contains(csp, "script-src 'self'; connect-src 'self';") {
+			t.Errorf("/admin (logged out): CSP must not allow Umami origin: %s", csp)
+		}
+
+		cookie := app.adminCookie(t)
+
+		// Authenticated overview tab (/admin)
+		dash := app.do(request{path: "/admin", headers: map[string]string{"Cookie": cookie}})
+		if dash.StatusCode != http.StatusOK {
+			t.Fatalf("/admin (logged in): status %d", dash.StatusCode)
+		}
+		if html := body(dash); strings.Contains(html, scriptTag) || strings.Contains(html, host) || strings.Contains(html, "data-website-id") {
+			t.Errorf("/admin (logged in): must not include Umami script or host")
+		}
+		if csp := dash.Header.Get("Content-Security-Policy"); strings.Contains(csp, host) || !strings.Contains(csp, "script-src 'self'; connect-src 'self';") {
+			t.Errorf("/admin (logged in): CSP must not allow Umami origin: %s", csp)
+		}
+
+		// Authenticated settings tab (/admin/innstillinger): omits script & CSP
+		// origin, while still showing the configured Umami settings in the UI.
+		settings := app.do(request{path: "/admin/innstillinger", headers: map[string]string{"Cookie": cookie}})
+		if settings.StatusCode != http.StatusOK {
+			t.Fatalf("/admin/innstillinger: status %d", settings.StatusCode)
+		}
+		settingsHTML := body(settings)
+		if strings.Contains(settingsHTML, scriptTag) || strings.Contains(settingsHTML, "data-website-id") {
+			t.Errorf("/admin/innstillinger: must not include Umami script tag")
+		}
+		if csp := settings.Header.Get("Content-Security-Policy"); strings.Contains(csp, host) || !strings.Contains(csp, "script-src 'self'; connect-src 'self';") {
+			t.Errorf("/admin/innstillinger: CSP must not allow Umami origin: %s", csp)
+		}
+		for _, want := range []string{`value="` + src + `"`, `value="` + id + `"`, "via " + host} {
+			if !strings.Contains(settingsHTML, want) {
+				t.Errorf("/admin/innstillinger: missing configured Umami detail %q", want)
+			}
+		}
+	}
+
+	t.Run("environment", func(t *testing.T) {
+		env := adminEnv()
+		env["UMAMI_SRC"] = "https://env-stats.example.org/script.js"
+		env["UMAMI_WEBSITE_ID"] = "env-site-1"
+		app := start(t, options{env: env})
+		check(t, app, "https://env-stats.example.org/script.js", "env-site-1", "https://env-stats.example.org", "env-stats.example.org")
+	})
+
+	t.Run("admin settings", func(t *testing.T) {
+		app := start(t, options{env: adminEnv()})
+		notice := app.saveIntegrations(t, map[string]string{
+			"umami-src": "https://admin-stats.example.org/script.js",
+			"umami-id":  "admin-site-2",
+		})
+		if !strings.HasPrefix(notice, "Lagret") {
+			t.Fatalf("save integrations: %q", notice)
+		}
+		check(t, app, "https://admin-stats.example.org/script.js", "admin-site-2", "https://admin-stats.example.org", "admin-stats.example.org")
+	})
+}
