@@ -263,13 +263,13 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, name
 }
 
 // contentSecurityPolicy allows the pages what they use and nothing more:
-// scripts from this server (and Umami's, when configured), podcast artwork
-// from anywhere over HTTPS, and inline styles (the decorative SVG and the
-// no-JavaScript fallback use them). The JSON-LD block is data, which CSP
-// doesn't govern.
+// scripts from this server (and Umami's, when configured on public pages),
+// podcast artwork from anywhere over HTTPS, and inline styles (the decorative
+// SVG and the no-JavaScript fallback use them). The JSON-LD block is data,
+// which CSP doesn't govern.
 func (s *Server) contentSecurityPolicy(p *page) string {
 	scripts := "'self'"
-	if p.Umami != nil {
+	if p.Umami != nil && !p.AdminPage {
 		if u, err := url.Parse(p.Umami.Src); err == nil && u.Scheme != "" && u.Host != "" {
 			scripts += " " + u.Scheme + "://" + u.Host
 		}
