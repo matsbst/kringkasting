@@ -1,10 +1,17 @@
 package nrk
 
+import "github.com/matsbst/kringkasting/internal/feedid"
+
 // NRK API response shapes, covering only the fields Kringkasting reads.
 // Checked against the recorded responses in testdata/nrk and the opt-in
 // live tests (go test -tags live ./internal/nrk).
 
 type link struct {
+	Href string `json:"href"`
+}
+
+type namedLink struct {
+	Name string `json:"name"`
 	Href string `json:"href"`
 }
 
@@ -69,11 +76,14 @@ type seriesResponse struct {
 
 // seasonResponse is /radio/catalog/{kind}/{id}/seasons/{seasonId}.
 type seasonResponse struct {
+	Name        string  `json:"name"`
 	Titles      titles  `json:"titles"`
 	SquareImage []image `json:"squareImage"`
 	Image       []image `json:"image"`
 	Links       struct {
-		Share *link `json:"share"`
+		Share   *link      `json:"share"`
+		Podcast *namedLink `json:"podcast"`
+		Series  *namedLink `json:"series"`
 	} `json:"_links"`
 	Embedded struct {
 		Episodes *struct {
@@ -85,6 +95,23 @@ type seasonResponse struct {
 			} `json:"_links"`
 		} `json:"episodes"`
 	} `json:"_embedded"`
+}
+
+// canonicalIDs returns NRK's canonical (seriesID, seasonID) from a season
+// response, falling back to the lowercased requested ids when omitted.
+func (r *seasonResponse) canonicalIDs(seriesID, seasonID string) (string, string) {
+	canonicalSeries := feedid.Canonical(seriesID)
+	switch {
+	case r.Links.Podcast != nil && feedid.ValidResource(r.Links.Podcast.Name):
+		canonicalSeries = feedid.Canonical(r.Links.Podcast.Name)
+	case r.Links.Series != nil && feedid.ValidResource(r.Links.Series.Name):
+		canonicalSeries = feedid.Canonical(r.Links.Series.Name)
+	}
+	canonicalSeason := feedid.Canonical(seasonID)
+	if feedid.ValidResource(r.Name) {
+		canonicalSeason = feedid.Canonical(r.Name)
+	}
+	return canonicalSeries, canonicalSeason
 }
 
 // manifest is /playback/manifest/{podcast|program}/{episodeId}.

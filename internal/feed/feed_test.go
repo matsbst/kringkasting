@@ -791,3 +791,83 @@ func TestSequentialRefreshResumesDescendingCheckpoint(t *testing.T) {
 		t.Errorf("resume requests = %v, want 2 sort=desc pages and no page 3", fake.Requests)
 	}
 }
+
+// Mixed-case feed and season ids share the same store row, cache version,
+// freshness probe and in-flight fetch instead of triggering repeated cold
+// fetches or creating duplicate SQLite rows.
+func TestMixedCaseFeedIDsAreCanonicalized(t *testing.T) {
+	feeds, s, fake, _ := env(t, func(method, url string) testutil.Reply {
+		if r, ok := manifestOK(url); ok {
+			return r
+		}
+		switch {
+		case strings.HasSuffix(url, "/radio/catalog/podcast/musikkhistorier/episodes"):
+			return reply(map[string]any{"_embedded": map[string]any{"episodes": []any{nrkEp("a1", 1)}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/musikkhistorier"):
+			return reply(map[string]any{"type": "podcast",
+				"series": map[string]any{"id": "musikkhistorier", "titles": map[string]any{"title": "Musikkhistorier"}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/musikkhistorier/seasons/miles-davis"):
+			return reply(map[string]any{
+				"name":   "miles-davis",
+				"titles": map[string]any{"title": "Miles Davis"},
+				"_links": map[string]any{"podcast": map[string]any{"name": "musikkhistorier"}},
+				"_embedded": map[string]any{"episodes": map[string]any{
+					"_embedded": map[string]any{"episodes": []any{nrkEp("m1", 1)}}}},
+			})
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	first, err := feeds.GetSeries("Musikkhistorier")
+	if err != nil || first == nil || first.ID != "musikkhistorier" || first.Version == 0 {
+		t.Fatalf("first series fetch: %+v, %v", first, err)
+	}
+	before := len(fake.Requests)
+	second, err := feeds.GetSeries("MUSIKKHISTORIER")
+	if err != nil || second == nil || second.ID != "musikkhistorier" || len(fake.Requests) != before {
+		t.Fatalf("second mixed-case fetch hit NRK (%d -> %d): %+v, %v", before, len(fake.Requests), second, err)
+	}
+	s.SetBacklogState("musikkhistorier", nil, true)
+	if !feeds.MetaIsFresh("Musikkhistorier") {
+		t.Error("MetaIsFresh must canonicalize mixed-case feed ids")
+	}
+
+	seasonFirst, err := feeds.GetSeries("Musikkhistorier/sesong/Miles-Davis")
+	if err != nil || seasonFirst == nil || seasonFirst.ID != "musikkhistorier/sesong/miles-davis" || seasonFirst.Version == 0 {
+		t.Fatalf("first season fetch: %+v, %v", seasonFirst, err)
+	}
+	beforeSeason := len(fake.Requests)
+	seasonSecond, err := feeds.GetSeries("musikkhistorier/sesong/MILES-DAVIS")
+	if err != nil || seasonSecond == nil || seasonSecond.ID != "musikkhistorier/sesong/miles-davis" || len(fake.Requests) != beforeSeason {
+		t.Fatalf("second mixed-case season fetch hit NRK (%d -> %d): %+v, %v", beforeSeason, len(fake.Requests), seasonSecond, err)
+	}
+
+	overview, err := s.ListSeriesOverview()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(overview) != 2 {
+		t.Fatalf("expected 2 canonical rows in SQLite, got %d: %+v", len(overview), overview)
+	}
+}
+
+// Chapters canonicalize the series id while keeping uppercase episode ids intact.
+func TestChapterLookupCanonicalizesSeriesNotEpisode(t *testing.T) {
+	s, _ := testutil.OpenStore(t)
+	kind := store.KindSeries
+	s.WriteSeries(&store.Series{ID: "radioteatret", Title: "Radioteatret", Link: "l", LastFetchedAt: clock.Now(), CatalogKind: &kind})
+	fake := &testutil.FakeNRK{Handle: func(string, string) testutil.Reply {
+		return reply(map[string]any{"indexPoints": []any{map[string]any{"title": "Del 1", "startPoint": "PT5S"}}})
+	}}
+	r := retry.New(s)
+	chapters := feed.NewChapters(s, nrk.New(fake, r, stats.New()), r)
+	if got := chapters.Get("Radioteatret", "DMPO39000514").Status; got != 200 {
+		t.Fatalf("first lookup status %d", got)
+	}
+	if got := chapters.Get("radioteatret", "DMPO39000514").Status; got != 200 {
+		t.Fatalf("cached lookup status %d", got)
+	}
+	if len(fake.Requests) != 1 || !strings.HasSuffix(fake.Requests[0], "/radio/catalog/series/radioteatret/episodes/DMPO39000514") {
+		t.Errorf("requests %v, want single canonical series + original episode case request", fake.Requests)
+	}
+}

@@ -36,6 +36,7 @@ func (s *Server) qrCode(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusNotFound)
 		return
 	}
+	feedID = feedid.Canonical(feedID)
 	code, err := qr.Encode(handoffURL(s.origin(r), feedID), qr.M)
 	if err != nil {
 		log.Printf("qr %s: %v", feedID, err)

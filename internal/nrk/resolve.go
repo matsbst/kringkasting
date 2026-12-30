@@ -94,6 +94,7 @@ func abs(n int) int {
 
 // show fetches a podcast or radio series' metadata.
 func (c *Client) show(kind store.CatalogKind, seriesID string) (*Show, store.CatalogKind, Outcome) {
+	seriesID = feedid.Canonical(seriesID)
 	transient := false
 	for _, k := range catalogOrder(&kind) {
 		var body seriesResponse
@@ -101,8 +102,12 @@ func (c *Client) show(kind store.CatalogKind, seriesID string) (*Show, store.Cat
 		transient = transient || isTransient(status)
 		if status == http.StatusOK && ok && body.Series != nil {
 			s := body.Series
-			return &Show{SeriesID: s.ID, Title: s.Titles.Title, Description: s.Titles.Subtitle,
-				ImageURL: closestImage(s.SquareImage, s.Image, 400), Link: seriesLink(body.Links.Share, k, s.ID),
+			canonicalID := feedid.Canonical(s.ID)
+			if canonicalID == "" {
+				canonicalID = seriesID
+			}
+			return &Show{SeriesID: canonicalID, Title: s.Titles.Title, Description: s.Titles.Subtitle,
+				ImageURL: closestImage(s.SquareImage, s.Image, 400), Link: seriesLink(body.Links.Share, k, canonicalID),
 				Umbrella: body.SeriesType == "umbrella"}, k, Found
 		}
 	}
@@ -114,13 +119,16 @@ func (c *Client) show(kind store.CatalogKind, seriesID string) (*Show, store.Cat
 
 // season fetches one season's metadata.
 func (c *Client) season(kind store.CatalogKind, seriesID, seasonID string) (*Show, Outcome) {
+	seriesID = feedid.Canonical(seriesID)
+	seasonID = feedid.Canonical(seasonID)
 	var body seasonResponse
 	status, ok := c.up.getJSON(API+"/radio/catalog/"+string(kind)+"/"+seriesID+"/seasons/"+seasonID, &body)
 	switch {
 	case status == http.StatusOK && ok:
-		return &Show{SeriesID: seriesID, SeasonID: seasonID, Title: body.Titles.Title, Description: body.Titles.Subtitle,
+		canonicalSeries, canonicalSeason := body.canonicalIDs(seriesID, seasonID)
+		return &Show{SeriesID: canonicalSeries, SeasonID: canonicalSeason, Title: body.Titles.Title, Description: body.Titles.Subtitle,
 			ImageURL: closestImage(body.SquareImage, body.Image, 400),
-			Link:     seriesLink(body.Links.Share, kind, feedid.Season(seriesID, seasonID))}, Found
+			Link:     seriesLink(body.Links.Share, kind, feedid.Season(canonicalSeries, canonicalSeason))}, Found
 	case isTransient(status):
 		return nil, Unavailable
 	}
@@ -129,6 +137,7 @@ func (c *Client) season(kind store.CatalogKind, seriesID, seasonID string) (*Sho
 
 // episodeSeason returns the season an episode belongs to ("" if none).
 func (c *Client) episodeSeason(kind store.CatalogKind, seriesID, episodeID string) (string, Outcome) {
+	seriesID = feedid.Canonical(seriesID)
 	var body EpisodeDetail
 	status, ok := c.up.getJSON(API+"/radio/catalog/"+string(kind)+"/"+seriesID+"/episodes/"+episodeID, &body)
 	switch {
@@ -137,7 +146,7 @@ func (c *Client) episodeSeason(kind store.CatalogKind, seriesID, episodeID strin
 			return "", Found
 		}
 		href := strings.TrimSuffix(body.Links.Season.Href, "/")
-		return href[strings.LastIndex(href, "/")+1:], Found
+		return feedid.Canonical(href[strings.LastIndex(href, "/")+1:]), Found
 	case isTransient(status):
 		return "", Unavailable
 	}
@@ -149,6 +158,8 @@ func (c *Client) episodeSeason(kind store.CatalogKind, seriesID, episodeID strin
 // the same concurrency cap, retry deadlines and cache lifetime as search.
 // NotFound means NRK doesn't know the podcast or series.
 func (c *Client) Resolve(link nrklink.Link) (Resolution, Outcome) {
+	link.SeriesID = feedid.Canonical(link.SeriesID)
+	link.SeasonID = feedid.Canonical(link.SeasonID)
 	if cached, ok := c.resolved.get(link); ok {
 		return cached, Found
 	}
@@ -167,14 +178,14 @@ func (c *Client) Resolve(link nrklink.Link) (Resolution, Outcome) {
 	if seasonID == "" && link.EpisodeID != "" && series.Umbrella {
 		// an umbrella podcast publishes standalone shows as seasons: an
 		// episode link offers its own show first
-		id, outcome := c.episodeSeason(kind, link.SeriesID, link.EpisodeID)
+		id, outcome := c.episodeSeason(kind, series.SeriesID, link.EpisodeID)
 		if outcome == Unavailable {
 			return Resolution{}, Unavailable
 		}
 		seasonID = id
 	}
 	if seasonID != "" {
-		season, outcome := c.season(kind, link.SeriesID, seasonID)
+		season, outcome := c.season(kind, series.SeriesID, seasonID)
 		if outcome == Unavailable {
 			return Resolution{}, Unavailable
 		}

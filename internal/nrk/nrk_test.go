@@ -218,6 +218,57 @@ func TestSeasonPagination(t *testing.T) {
 	}
 }
 
+// Mixed-case series and season ids are canonicalized before talking to NRK
+// and when constructing stored ids, while episode ids preserve case.
+func TestCanonicalSeriesAndSeasonIDs(t *testing.T) {
+	c, fake := newClient(t, func(method, url string) testutil.Reply {
+		switch {
+		case strings.HasSuffix(url, "/radio/catalog/podcast/musikkhistorier/episodes"):
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{nrkEpisode("e1")}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/musikkhistorier"):
+			return jsonReply(map[string]any{"seriesType": "umbrella", "type": "podcast",
+				"series": map[string]any{"id": "musikkhistorier", "titles": map[string]any{"title": "Musikkhistorier"}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/musikkhistorier/seasons/miles-davis"):
+			return jsonReply(map[string]any{
+				"name":   "miles-davis",
+				"titles": map[string]any{"title": "Miles Davis"},
+				"_links": map[string]any{"podcast": map[string]any{"name": "musikkhistorier"}},
+				"_embedded": map[string]any{"episodes": map[string]any{
+					"_embedded": map[string]any{"episodes": []any{nrkEpisode("e1")}}}},
+			})
+		case strings.HasSuffix(url, "/radio/catalog/series/radioteatret/episodes/DMPO39000514"):
+			return jsonReply(map[string]any{"indexPoints": []any{}})
+		case strings.Contains(url, "/playback/manifest/"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{map[string]any{"url": "https://x/e.mp3"}}}})
+		case method == "HEAD":
+			return testutil.Reply{Status: 200}
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	series, outcome := c.GetSeries("Musikkhistorier", FetchOptions{})
+	if outcome != Found || series.ID != "musikkhistorier" || series.Link != "https://radio.nrk.no/podkast/musikkhistorier" {
+		t.Fatalf("GetSeries mixed-case: %+v %v", series, outcome)
+	}
+	season, outcome := c.GetSeason("Musikkhistorier", "Miles-Davis", FetchOptions{})
+	if outcome != Found || season.ID != "musikkhistorier/sesong/miles-davis" ||
+		season.Link != "https://radio.nrk.no/podkast/musikkhistorier/sesong/miles-davis" {
+		t.Fatalf("GetSeason mixed-case: %+v %v", season, outcome)
+	}
+	kind := store.KindSeries
+	if _, status := c.GetEpisodeResult("Radioteatret", "DMPO39000514", &kind); status != 200 {
+		t.Fatalf("GetEpisodeResult mixed-case series + uppercase episode: status %d", status)
+	}
+	for _, req := range fake.Requests {
+		if strings.Contains(req, "Musikkhistorier") || strings.Contains(req, "Miles-Davis") || strings.Contains(req, "Radioteatret") {
+			t.Errorf("non-canonical slug reached NRK: %s", req)
+		}
+	}
+	if fake.Count("/radio/catalog/series/radioteatret/episodes/DMPO39000514") != 1 {
+		t.Errorf("episode id case was not preserved: %v", fake.Requests)
+	}
+}
+
 func TestSearch(t *testing.T) {
 	var queries []string
 	c, fake := newClient(t, func(method, url string) testutil.Reply {

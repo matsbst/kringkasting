@@ -391,6 +391,7 @@ func filterSkipped(candidates []Episode, skip map[string]bool) []Episode {
 // SkipEpisodeIDs the result holds only episodes NOT in that set (an
 // incremental update the caller merges with what it has).
 func (c *Client) GetSeries(seriesID string, opts FetchOptions) (*store.Series, Outcome) {
+	seriesID = feedid.Canonical(seriesID)
 	var (
 		episodeStatus, seriesStatus int
 		episodesBody                episodesPage
@@ -430,9 +431,13 @@ func (c *Client) GetSeries(seriesID string, opts FetchOptions) (*store.Series, O
 		}
 		kind := usedKind
 		s := seriesBody.Series
+		canonicalID := feedid.Canonical(s.ID)
+		if canonicalID == "" {
+			canonicalID = seriesID
+		}
 		return &store.Series{
-			ID: s.ID, Title: s.Titles.Title, Subtitle: s.Titles.Subtitle,
-			Link:          seriesLink(seriesBody.Links.Share, kind, s.ID),
+			ID: canonicalID, Title: s.Titles.Title, Subtitle: s.Titles.Subtitle,
+			Link:          seriesLink(seriesBody.Links.Share, kind, canonicalID),
 			ImageURL:      preferredImage(s.SquareImage, s.Image),
 			LastFetchedAt: clock.Now(),
 			CatalogKind:   &kind,
@@ -522,6 +527,8 @@ func (c *Client) extractEpisodes(series *seriesResponse, page *episodesPage, opt
 // composite "{seriesId}/sesong/{seasonId}" id. Seasons are small, so
 // every refresh walks the whole season.
 func (c *Client) GetSeason(seriesID, seasonID string, opts FetchOptions) (*store.Series, Outcome) {
+	seriesID = feedid.Canonical(seriesID)
+	seasonID = feedid.Canonical(seasonID)
 	transient := false
 	for _, kind := range catalogOrder(opts.CatalogKind) {
 		var body seasonResponse
@@ -549,7 +556,8 @@ func (c *Client) GetSeason(seriesID, seasonID string, opts FetchOptions) (*store
 				opts.OnIncomplete()
 			}
 		}
-		feedID := feedid.Season(seriesID, seasonID)
+		canonicalSeries, canonicalSeason := body.canonicalIDs(seriesID, seasonID)
+		feedID := feedid.Season(canonicalSeries, canonicalSeason)
 		k := kind
 		return &store.Series{
 			ID: feedID, Title: body.Titles.Title, Subtitle: body.Titles.Subtitle,
@@ -617,6 +625,7 @@ func isAscendingListing(href string, page *episodesPage) bool {
 // (falling back to walking forward if NRK still returns an ascending page).
 // nil means the first page failed transiently.
 func (c *Client) GetNewEpisodes(seriesID string, kind store.CatalogKind, opts FetchOptions) *NewEpisodesResult {
+	seriesID = feedid.Canonical(seriesID)
 	episodes := []episodeWithMedia{}
 	href := "/radio/catalog/" + string(kind) + "/" + seriesID + "/episodes?page=1&pageSize=50"
 	if opts.CursorHref != nil {
@@ -699,6 +708,7 @@ func (c *Client) GetNewEpisodes(seriesID string, kind store.CatalogKind, opts Fe
 // episodeId. Status is 200, 404 (not in either catalog) or 503.
 // The stored catalog kind, when known, is tried first.
 func (c *Client) GetEpisodeResult(seriesID, episodeID string, kind *store.CatalogKind) (*EpisodeDetail, int) {
+	seriesID = feedid.Canonical(seriesID)
 	failed := false
 	for _, kind := range catalogOrder(kind) {
 		var detail EpisodeDetail
@@ -794,7 +804,7 @@ func (c *Client) ListClipIDs(feedID, cursorHref string, kind *store.CatalogKind)
 // listPage fetches one archive listing page. An empty cursor starts from
 // the first page, trying both catalogs; href is the page actually used.
 func (c *Client) listPage(feedID, cursorHref string, kind *store.CatalogKind) (body episodesPage, href string, status int, ok bool) {
-	ref := feedid.Parse(feedID)
+	ref := feedid.Parse(feedid.Canonical(feedID))
 	href = cursorHref
 	if href != "" {
 		if !strings.HasPrefix(href, "/") {

@@ -136,11 +136,18 @@ func TestLinkSearch(t *testing.T) {
 			t.Errorf("unexpected request %s", request)
 		}
 	}
-	// repeated links are served from the cache
+	// repeated links are served from the cache (including mixed-case variants)
 	before := len(fake.Requests)
 	fragment(t, a, "https://radio.nrk.no/podkast/musikkhistorier/sesong/miles-davis--bak-mytene")
+	status, html := fragment(t, a, "https://radio.nrk.no/podkast/Musikkhistorier/sesong/Miles-Davis--Bak-Mytene")
+	if status != http.StatusOK {
+		t.Errorf("mixed-case link: status %d", status)
+	}
+	if got := feedLinks(html); strings.Join(got, " ") != "/api/feeds/musikkhistorier/sesong/miles-davis--bak-mytene /api/feeds/musikkhistorier" {
+		t.Errorf("mixed-case link feeds: %v", got)
+	}
 	if len(fake.Requests) != before {
-		t.Error("a repeated link should not reach NRK again")
+		t.Error("a repeated or mixed-case link should not reach NRK again")
 	}
 }
 

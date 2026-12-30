@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/matsbst/kringkasting/internal/clock"
+	"github.com/matsbst/kringkasting/internal/feedid"
 	"github.com/matsbst/kringkasting/internal/nrk"
 	"github.com/matsbst/kringkasting/internal/retry"
 	"github.com/matsbst/kringkasting/internal/store"
@@ -60,6 +61,7 @@ func NewChapters(s *store.Store, client *nrk.Client, r *retry.Retry) *Chapters {
 // cache key uses the resolved id, so 404s cached under hash ids by
 // earlier versions are never read again.
 func (c *Chapters) Get(seriesID, feedEpisodeID string) ChaptersResult {
+	seriesID = feedid.Canonical(seriesID)
 	episodeID := c.store.ReadNrkEpisodeID(seriesID, feedEpisodeID)
 	if episodeID == "" {
 		episodeID = feedEpisodeID

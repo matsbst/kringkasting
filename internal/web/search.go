@@ -69,9 +69,9 @@ func (s *Server) toSummaries(results []nrk.SearchResult) []SeriesSummary {
 		if images == nil {
 			images = result.Images
 		}
-		summary := SeriesSummary{SeriesID: result.SeriesID, Title: result.Title, Description: result.Description}
+		summary := SeriesSummary{SeriesID: feedid.Canonical(result.SeriesID), Title: result.Title, Description: result.Description}
 		if result.Type == "customSeason" && result.SeasonID != nil && *result.SeasonID != "" {
-			summary.SeasonID = *result.SeasonID
+			summary.SeasonID = feedid.Canonical(*result.SeasonID)
 		}
 		// Search hits carry only type ("podcast", "series", "customSeason")
 		// with no share link or parent catalog kind. NRK's customSeason hits

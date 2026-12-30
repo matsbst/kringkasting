@@ -36,6 +36,13 @@ func TestParse(t *testing.T) {
 		{"https://radio.nrk.no/serie/kveldsnytt/sesong/202610/DKOS99101026", Supported,
 			Link{Kind: Series, SeriesID: "kveldsnytt", SeasonID: "202610", EpisodeID: "DKOS99101026"}},
 
+		// mixed-case series and season slugs canonicalize to lowercase, while
+		// episode ids keep their case
+		{"https://radio.nrk.no/podkast/Musikkhistorier/sesong/Miles-Davis--Bak-Mytene", Supported,
+			Link{Kind: Podcast, SeriesID: "musikkhistorier", SeasonID: "miles-davis--bak-mytene"}},
+		{"https://radio.nrk.no/serie/Radioteatret-NRK-P1pluss/DMPO39010014", Supported,
+			Link{Kind: Series, SeriesID: "radioteatret-nrk-p1pluss", EpisodeID: "DMPO39010014"}},
+
 		// links that are not supported podcast links
 		{"https://tv.nrk.no/serie/skam", Unsupported, Link{}},
 		{"https://www.nrk.no/norge/en-sak-1.123", Unsupported, Link{}},
