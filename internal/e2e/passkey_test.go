@@ -28,6 +28,7 @@ type softKey struct {
 	id        []byte
 	userID    []byte
 	signCount uint32
+	noUV      bool // omit the UV flag to simulate a presence-only roaming key
 }
 
 func newSoftKey(t *testing.T) *softKey {
@@ -42,10 +43,14 @@ func newSoftKey(t *testing.T) *softKey {
 
 type publicKeyOptions struct {
 	PublicKey struct {
-		Challenge string `json:"challenge"`
-		User      struct {
+		Challenge        string `json:"challenge"`
+		UserVerification string `json:"userVerification"`
+		User             struct {
 			ID string `json:"id"`
 		} `json:"user"`
+		AuthenticatorSelection struct {
+			UserVerification string `json:"userVerification"`
+		} `json:"authenticatorSelection"`
 	} `json:"publicKey"`
 }
 
@@ -57,7 +62,10 @@ func (k *softKey) clientData(kind, challenge string) []byte {
 func (k *softKey) authData(attested bool) []byte {
 	rpIDHash := sha256.Sum256([]byte(strings.TrimPrefix(origin, "https://")))
 	data := append([]byte{}, rpIDHash[:]...)
-	flags := byte(0x01 | 0x04) // user present, user verified
+	flags := byte(0x01) // user present
+	if !k.noUV {
+		flags |= 0x04 // user verified
+	}
 	if attested {
 		flags |= 0x40
 	}
@@ -357,5 +365,79 @@ func TestAdminPasskeysRequireFreshSession(t *testing.T) {
 	deleteNotice, _ := url.QueryUnescape(strings.TrimPrefix(freshDelete.Header.Get("Location"), "/admin/innstillinger?m="))
 	if freshDelete.StatusCode != http.StatusSeeOther || !strings.Contains(deleteNotice, "Passnøkkelen er fjernet") || app.Store.CountPasskeys() != 1 {
 		t.Fatalf("fresh passkey-delete: %d %q (count=%d)", freshDelete.StatusCode, deleteNotice, app.Store.CountPasskeys())
+	}
+}
+
+// Passkey ceremonies require user verification (UV=1) on both registration
+// and login, and login/begin is rate limited.
+func TestAdminPasskeysRequireUVAndRateLimitBegin(t *testing.T) {
+	app := start(t, options{env: adminEnv()})
+	adminCookie := app.adminCookie(t)
+
+	// Registration options must require user verification, and a presence-only
+	// attestation (UV=0) must be rejected.
+	presenceOnly := newSoftKey(t)
+	presenceOnly.noUV = true
+	resp, _ := ceremony(t, app, "register", adminCookie, func(o []byte) []byte {
+		var parsed publicKeyOptions
+		if err := json.Unmarshal(o, &parsed); err != nil {
+			t.Fatalf("parse creation options: %v", err)
+		}
+		if parsed.PublicKey.AuthenticatorSelection.UserVerification != "required" {
+			t.Errorf("register userVerification = %q, want required", parsed.PublicKey.AuthenticatorSelection.UserVerification)
+		}
+		return presenceOnly.create(t, o)
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("presence-only registration (UV=0): got %d %s, want 400", resp.StatusCode, body(resp))
+	}
+
+	// Register a normal UV-capable passkey.
+	device := newSoftKey(t)
+	resp, _ = ceremony(t, app, "register", adminCookie, func(o []byte) []byte { return device.create(t, o) })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("UV=1 registration: %d %s", resp.StatusCode, body(resp))
+	}
+
+	// Login options must require user verification, and a presence-only
+	// assertion (UV=0) from the registered passkey must be rejected.
+	device.noUV = true
+	resp, _ = ceremony(t, app, "login", "", func(o []byte) []byte {
+		var parsed publicKeyOptions
+		if err := json.Unmarshal(o, &parsed); err != nil {
+			t.Fatalf("parse assertion options: %v", err)
+		}
+		if parsed.PublicKey.UserVerification != "required" {
+			t.Errorf("login userVerification = %q, want required", parsed.PublicKey.UserVerification)
+		}
+		return device.get(t, o)
+	})
+	if resp.StatusCode != http.StatusUnauthorized || strings.Contains(resp.Header.Get("Set-Cookie"), "kringkasting_admin=") {
+		t.Fatalf("presence-only login (UV=0): got %d %q %s, want 401 without session", resp.StatusCode, resp.Header.Get("Set-Cookie"), body(resp))
+	}
+
+	// The same passkey with UV=1 succeeds.
+	device.noUV = false
+	resp, _ = ceremony(t, app, "login", "", func(o []byte) []byte { return device.get(t, o) })
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Set-Cookie"), "kringkasting_admin=") {
+		t.Fatalf("UV=1 login: got %d %q %s, want 200 with session", resp.StatusCode, resp.Header.Get("Set-Cookie"), body(resp))
+	}
+
+	// Unauthenticated login/begin is rate limited per client (burst 10).
+	const floodIP = "203.0.113.88"
+	for i := range 10 {
+		r := app.do(request{method: http.MethodPost, path: "/admin/passkey/login/begin",
+			headers: map[string]string{"Content-Type": "application/json"}, body: "{}", remote: floodIP})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("login/begin %d within burst: got %d %s, want 200", i+1, r.StatusCode, body(r))
+		}
+	}
+	limited := app.do(request{method: http.MethodPost, path: "/admin/passkey/login/begin",
+		headers: map[string]string{"Content-Type": "application/json"}, body: "{}", remote: floodIP})
+	if limited.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("11th login/begin from %s: got %d %s, want 429", floodIP, limited.StatusCode, body(limited))
+	}
+	if !strings.Contains(body(limited), "For mange forsøk") {
+		t.Errorf("429 response missing Norwegian message: %s", body(limited))
 	}
 }

@@ -40,12 +40,14 @@ type ceremony struct {
 	register bool
 	name     string
 	expires  time.Time
+	seq      uint64
 }
 
 type passkeys struct {
 	webauthn *webauthn.WebAuthn
 
 	mu         sync.Mutex
+	seq        uint64
 	ceremonies map[string]ceremony
 }
 
@@ -123,17 +125,46 @@ func (p *passkeys) start(w http.ResponseWriter, secure bool, c ceremony) {
 	c.expires = now.Add(ceremonyTTL)
 	p.mu.Lock()
 	for key, waiting := range p.ceremonies {
-		if waiting.expires.Before(now) {
+		if !waiting.expires.After(now) {
 			delete(p.ceremonies, key)
 		}
 	}
-	if len(p.ceremonies) >= maxCeremonies {
-		p.ceremonies = map[string]ceremony{}
+	for len(p.ceremonies) >= maxCeremonies {
+		p.evictCeremony()
 	}
+	p.seq++
+	c.seq = p.seq
 	p.ceremonies[id] = c
 	p.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: ceremonyCookie, Value: id, Path: "/admin", HttpOnly: true, Secure: secure,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(ceremonyTTL.Seconds())})
+}
+
+// evictCeremony drops one waiting ceremony (caller holds p.mu): the oldest
+// unauthenticated login ceremony if any exists, otherwise the oldest overall,
+// so a login flood cannot drop an admin's active registration.
+func (p *passkeys) evictCeremony() {
+	var victim string
+	var victimC ceremony
+	found := false
+	for key, cur := range p.ceremonies {
+		if !found || betterEvictionTarget(cur, victimC) {
+			victim, victimC, found = key, cur, true
+		}
+	}
+	if found {
+		delete(p.ceremonies, victim)
+	}
+}
+
+func betterEvictionTarget(a, b ceremony) bool {
+	if a.register != b.register {
+		return !a.register
+	}
+	if !a.expires.Equal(b.expires) {
+		return a.expires.Before(b.expires)
+	}
+	return a.seq < b.seq
 }
 
 // finish takes the ceremony back out; each can be finished once.
@@ -206,7 +237,11 @@ func (s *Server) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	creation, session, err := s.passkeys.webauthn.BeginRegistration(user,
-		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			ResidentKey:        protocol.ResidentKeyRequirementRequired,
+			RequireResidentKey: protocol.ResidentKeyRequired(),
+			UserVerification:   protocol.VerificationRequired,
+		}),
 		webauthn.WithExclusions(webauthn.Credentials(user.credentials).CredentialDescriptors()))
 	if err != nil {
 		log.Printf("passkey registration: %v", err)
@@ -255,12 +290,17 @@ func (s *Server) passkeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) passkeyLoginBegin(w http.ResponseWriter, r *http.Request) {
+	if !s.limiter.allowScoped("passkeybegin", clientKey(r), 10, 0.1, 40, 0.5) {
+		writeJSON(w, http.StatusTooManyRequests, message{"For mange forsøk. Vent litt og prøv igjen."})
+		return
+	}
 	user, err := s.adminUser()
 	if err != nil || len(user.credentials) == 0 {
 		writeJSON(w, http.StatusNotFound, message{"Ingen passnøkler er registrert"})
 		return
 	}
-	assertion, session, err := s.passkeys.webauthn.BeginLogin(user)
+	assertion, session, err := s.passkeys.webauthn.BeginLogin(user,
+		webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
 		log.Printf("passkey login: %v", err)
 		writeJSON(w, http.StatusInternalServerError, message{"Kunne ikke starte innloggingen"})
