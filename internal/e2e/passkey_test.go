@@ -12,8 +12,11 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
+
+	"github.com/matsbst/kringkasting/internal/clock"
 )
 
 var b64 = base64.RawURLEncoding
@@ -237,5 +240,111 @@ func TestAdminPasskeysNeedHTTPS(t *testing.T) {
 	resp := app.do(request{method: http.MethodPost, path: "/admin/passkey/login/begin", body: "{}"})
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("passkey routes without https: %d", resp.StatusCode)
+	}
+}
+
+// Adding or removing a passkey needs a login within the last 10 minutes,
+// so a stolen session cookie can't plant a passkey and escalate to a fresh
+// session.
+func TestAdminPasskeysRequireFreshSession(t *testing.T) {
+	app := start(t, options{env: adminEnv()})
+	staleCookie := app.adminCookie(t)
+
+	first := newSoftKey(t)
+	resp, _ := ceremony(t, app, "register", staleCookie, func(o []byte) []byte { return first.create(t, o) })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial register: %d %s", resp.StatusCode, body(resp))
+	}
+	html := app.admin(t, "/innstillinger")
+	id := html[strings.Index(html, `name="passkey" value="`)+len(`name="passkey" value="`):]
+	id = id[:strings.Index(id, `"`)]
+
+	// Start a registration ceremony while the session is still fresh (9 min),
+	// then let the session go stale (11 min) before finishing it while the
+	// 3-minute ceremony is still unexpired.
+	clock.Pin(fixedStart.Add(9 * time.Minute))
+	begin := app.do(request{method: http.MethodPost, path: "/admin/passkey/register/begin",
+		headers: map[string]string{"Content-Type": "application/json", "Cookie": staleCookie},
+		body:    `{"name":"Sen nøkkel"}`, remote: "203.0.113.79"})
+	options := body(begin)
+	if begin.StatusCode != http.StatusOK {
+		t.Fatalf("register begin at 9m: %d %s", begin.StatusCode, options)
+	}
+	ceremonyCookie, _, _ := strings.Cut(begin.Header.Get("Set-Cookie"), ";")
+	second := newSoftKey(t)
+	answer := second.create(t, []byte(options))
+
+	clock.Pin(fixedStart.Add(11 * time.Minute))
+
+	// register/finish with a ceremony started earlier must be refused once the session is stale
+	finishEarly := app.do(request{method: http.MethodPost, path: "/admin/passkey/register/finish",
+		headers: map[string]string{"Content-Type": "application/json", "Cookie": staleCookie + "; " + ceremonyCookie},
+		body:    string(answer), remote: "203.0.113.79"})
+	if text := body(finishEarly); finishEarly.StatusCode != http.StatusForbidden || !strings.Contains(text, "Logg inn på nytt") {
+		t.Errorf("stale register/finish (earlier ceremony): %d %s", finishEarly.StatusCode, text)
+	}
+
+	// register/begin with a stale session must be refused
+	staleBegin := app.do(request{method: http.MethodPost, path: "/admin/passkey/register/begin",
+		headers: map[string]string{"Content-Type": "application/json", "Cookie": staleCookie},
+		body:    `{"name":"Angriper"}`, remote: "203.0.113.79"})
+	if text := body(staleBegin); staleBegin.StatusCode != http.StatusForbidden || !strings.Contains(text, "Logg inn på nytt") {
+		t.Errorf("stale register/begin: %d %s", staleBegin.StatusCode, text)
+	}
+
+	// register/finish without a ceremony on a stale session must still fail with 403
+	staleFinish := app.do(request{method: http.MethodPost, path: "/admin/passkey/register/finish",
+		headers: map[string]string{"Content-Type": "application/json", "Cookie": staleCookie},
+		body:    "{}", remote: "203.0.113.79"})
+	if text := body(staleFinish); staleFinish.StatusCode != http.StatusForbidden || !strings.Contains(text, "Logg inn på nytt") {
+		t.Errorf("stale register/finish: %d %s", staleFinish.StatusCode, text)
+	}
+
+	// passkey-delete with a stale session must be refused and leave the passkey intact
+	staleDelete := app.do(request{method: http.MethodPost, path: "/admin",
+		body:    url.Values{"action": {"passkey-delete"}, "passkey": {id}}.Encode(),
+		headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Cookie": staleCookie}})
+	notice, _ := url.QueryUnescape(strings.TrimPrefix(staleDelete.Header.Get("Location"), "/admin/innstillinger?m="))
+	if staleDelete.StatusCode != http.StatusSeeOther || !strings.Contains(notice, "Logg inn på nytt") {
+		t.Errorf("stale passkey-delete: %d %q", staleDelete.StatusCode, notice)
+	}
+	if app.Store.CountPasskeys() != 1 {
+		t.Fatalf("stale passkey-delete or register changed passkey count to %d", app.Store.CountPasskeys())
+	}
+
+	// /admin/innstillinger locks the passkey controls for a stale session
+	stalePage := body(app.do(request{path: "/admin/innstillinger", headers: map[string]string{"Cookie": staleCookie}}))
+	for _, want := range []string{
+		"For å legge til eller fjerne passnøkler må du ha logget inn de siste 10 minuttene",
+		`<input id="passkey-name" name="name" maxlength="60" placeholder="Navn, f.eks. iPhone" disabled`,
+		`name="action" value="passkey-delete"/><input type="hidden" name="passkey" value="` + id + `"/><button type="submit" disabled`,
+	} {
+		if !strings.Contains(stalePage, want) {
+			t.Errorf("stale settings page missing %q", want)
+		}
+	}
+
+	// Signing in again with the passkey yields a fresh session that can register and delete
+	loginResp, _ := ceremony(t, app, "login", "", func(o []byte) []byte { return first.get(t, o) })
+	freshCookie, _, _ := strings.Cut(loginResp.Header.Get("Set-Cookie"), ";")
+	if loginResp.StatusCode != http.StatusOK || !strings.HasPrefix(freshCookie, "kringkasting_admin=") {
+		t.Fatalf("fresh passkey login: %d %q %s", loginResp.StatusCode, freshCookie, body(loginResp))
+	}
+	freshPage := body(app.do(request{path: "/admin/innstillinger", headers: map[string]string{"Cookie": freshCookie}}))
+	if strings.Contains(freshPage, "For å legge til eller fjerne passnøkler") {
+		t.Error("fresh session should not show passkey lock banner")
+	}
+
+	resp, _ = ceremony(t, app, "register", freshCookie, func(o []byte) []byte { return second.create(t, o) })
+	if resp.StatusCode != http.StatusOK || app.Store.CountPasskeys() != 2 {
+		t.Fatalf("fresh register: %d %s (count=%d)", resp.StatusCode, body(resp), app.Store.CountPasskeys())
+	}
+
+	freshDelete := app.do(request{method: http.MethodPost, path: "/admin",
+		body:    url.Values{"action": {"passkey-delete"}, "passkey": {id}}.Encode(),
+		headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Cookie": freshCookie}})
+	deleteNotice, _ := url.QueryUnescape(strings.TrimPrefix(freshDelete.Header.Get("Location"), "/admin/innstillinger?m="))
+	if freshDelete.StatusCode != http.StatusSeeOther || !strings.Contains(deleteNotice, "Passnøkkelen er fjernet") || app.Store.CountPasskeys() != 1 {
+		t.Fatalf("fresh passkey-delete: %d %q (count=%d)", freshDelete.StatusCode, deleteNotice, app.Store.CountPasskeys())
 	}
 }

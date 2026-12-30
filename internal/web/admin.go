@@ -100,7 +100,7 @@ func adminTabPath(path string) bool {
 
 func (s *Server) adminPage(w http.ResponseWriter, r *http.Request, view adminView) {
 	noStore(w)
-	view.Passkeys = s.passkeyView(view.Dashboard != nil)
+	view.Passkeys = s.passkeyView(r, view.Dashboard != nil)
 	title := "Admin – Kringkasting"
 	if d := view.Dashboard; d != nil {
 		for _, tab := range d.Tabs {
@@ -219,7 +219,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		redirectAdmin(w, "/admin/innstillinger")
 		return
 	case "passkey-delete":
-		redirectAdmin(w, "/admin/innstillinger?m="+nrk.EncodeURIComponent(s.deletePasskey(r.PostForm.Get("passkey"))))
+		redirectAdmin(w, "/admin/innstillinger?m="+nrk.EncodeURIComponent(s.deletePasskey(r)))
 		return
 	}
 	if r.PostForm.Get("action") == "cleanup" {
