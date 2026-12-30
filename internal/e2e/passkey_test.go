@@ -49,6 +49,7 @@ type publicKeyOptions struct {
 			ID string `json:"id"`
 		} `json:"user"`
 		AuthenticatorSelection struct {
+			ResidentKey      string `json:"residentKey"`
 			UserVerification string `json:"userVerification"`
 		} `json:"authenticatorSelection"`
 	} `json:"publicKey"`
@@ -382,6 +383,9 @@ func TestAdminPasskeysRequireUVAndRateLimitBegin(t *testing.T) {
 		var parsed publicKeyOptions
 		if err := json.Unmarshal(o, &parsed); err != nil {
 			t.Fatalf("parse creation options: %v", err)
+		}
+		if parsed.PublicKey.AuthenticatorSelection.ResidentKey != "required" {
+			t.Errorf("register residentKey = %q, want required", parsed.PublicKey.AuthenticatorSelection.ResidentKey)
 		}
 		if parsed.PublicKey.AuthenticatorSelection.UserVerification != "required" {
 			t.Errorf("register userVerification = %q, want required", parsed.PublicKey.AuthenticatorSelection.UserVerification)

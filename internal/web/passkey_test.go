@@ -122,7 +122,8 @@ func TestPasskeyCeremonyEvictionAllRegistrationsAndTies(t *testing.T) {
 	}
 }
 
-// passkeyLoginBegin enforces both per-client and global rate limits.
+// passkeyLoginBegin enforces a per-client rate limit without a global lockout
+// bucket, so flooding from other clients cannot lock out an admin.
 func TestPasskeyLoginBeginRateLimit(t *testing.T) {
 	defer clock.Unpin()
 	start := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
@@ -146,7 +147,11 @@ func TestPasskeyLoginBeginRateLimit(t *testing.T) {
 
 	post := func(remote string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "https://kringkast.example/admin/passkey/login/begin", strings.NewReader("{}"))
-		req.RemoteAddr = remote + ":12345"
+		if strings.Contains(remote, ":") {
+			req.RemoteAddr = "[" + remote + "]:12345"
+		} else {
+			req.RemoteAddr = remote + ":12345"
+		}
 		rec := httptest.NewRecorder()
 		s.passkeyRoutes(rec, req, "login/begin")
 		return rec
@@ -166,22 +171,36 @@ func TestPasskeyLoginBeginRateLimit(t *testing.T) {
 		t.Errorf("expected Norwegian 429 message, got %s", rec.Body.String())
 	}
 
-	// Another client is unaffected by the first client's burst until the
-	// global burst (40 total allowed requests) is exhausted.
-	for clientIdx := range 3 {
+	// Many other IPv4 and IPv6 /64 clients flooding past their per-client
+	// limits must not lock out a fresh client.
+	for clientIdx := range 10 {
 		ip := fmt.Sprintf("203.0.113.%d", 20+clientIdx)
 		for i := range 10 {
 			if r := post(ip); r.Code == http.StatusTooManyRequests {
 				t.Fatalf("client %s request %d unexpectedly rate limited", ip, i+1)
 			}
 		}
+		if r := post(ip); r.Code != http.StatusTooManyRequests {
+			t.Fatalf("client %s 11th request: got %d, want 429", ip, r.Code)
+		}
 	}
-	// 40 total allowed requests consumed; a fresh IP must now hit the global limit.
-	if r := post("203.0.113.99"); r.Code != http.StatusTooManyRequests {
-		t.Fatalf("41st global request from fresh IP: got %d, want 429", r.Code)
+	for subnet := range 6 {
+		ip := fmt.Sprintf("2001:db8:abcd:%x::1", subnet)
+		for i := range 10 {
+			if r := post(ip); r.Code == http.StatusTooManyRequests {
+				t.Fatalf("IPv6 client %s request %d unexpectedly rate limited", ip, i+1)
+			}
+		}
+		if r := post(ip); r.Code != http.StatusTooManyRequests {
+			t.Fatalf("IPv6 client %s 11th request: got %d, want 429", ip, r.Code)
+		}
+	}
+	// A fresh client (the admin) must still get through while others flood.
+	if r := post("203.0.113.99"); r.Code == http.StatusTooManyRequests {
+		t.Fatalf("fresh client unexpectedly rate limited during flood: %d", r.Code)
 	}
 
-	// After waiting for refill, a request is allowed again.
+	// After waiting for refill, the earlier limited client is allowed again.
 	clock.Pin(start.Add(15 * time.Second))
 	if r := post("203.0.113.10"); r.Code == http.StatusTooManyRequests {
 		t.Fatalf("request after refill still rate limited: %d", r.Code)

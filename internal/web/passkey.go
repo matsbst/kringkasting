@@ -27,7 +27,7 @@ const (
 	// ceremonyTTL is how long a started registration or login stays valid
 	ceremonyTTL = 3 * time.Minute
 	// maxCeremonies bounds the ones waiting at once
-	maxCeremonies  = 100
+	maxCeremonies  = 1000
 	ceremonyCookie = "kringkasting_ceremony"
 	// userHandleKey stores the admin's random WebAuthn user handle
 	userHandleKey  = "admin-user-handle"
@@ -290,7 +290,10 @@ func (s *Server) passkeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) passkeyLoginBegin(w http.ResponseWriter, r *http.Request) {
-	if !s.limiter.allowScoped("passkeybegin", clientKey(r), 10, 0.1, 40, 0.5) {
+	// per-client only (no shared global bucket), so flooding from other
+	// addresses can never lock out the admin under ADMIN_PASSKEY_ONLY;
+	// one-at-a-time ceremony eviction bounds memory
+	if !s.limiter.allowClient("passkeybegin", clientKey(r), 10, 0.1) {
 		writeJSON(w, http.StatusTooManyRequests, message{"For mange forsøk. Vent litt og prøv igjen."})
 		return
 	}
