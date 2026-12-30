@@ -1,6 +1,7 @@
 package nrk
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -412,6 +413,192 @@ func TestStopCancelsRequests(t *testing.T) {
 		t.Error("a cancelled request must not count as an NRK failure")
 	}
 }
+
+// A response body read cut off by Stop mid-JSON-decode must not record
+// upstream error stats, persist retry backoff, or burn manifest failures.
+func TestStopMidBodyDecodeSkipsStatsAndBackoff(t *testing.T) {
+	newStreamingTransport := func(buf int) (http.RoundTripper, chan struct{}) {
+		reading := make(chan struct{}, buf)
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			body := &cutOffBody{
+				chunk:   []byte(`{"series":`),
+				ctx:     req.Context(),
+				reading: reading,
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       body,
+			}, nil
+		})
+		return rt, reading
+	}
+
+	t.Run("GetJSON", func(t *testing.T) {
+		s, _ := testutil.OpenStore(t)
+		r := retry.New(s)
+		counters := stats.New()
+		rt, reading := newStreamingTransport(1)
+		c := New(rt, r, counters)
+
+		url := API + "/mid-body"
+		type result struct {
+			status    int
+			ok        bool
+			attempted bool
+		}
+		done := make(chan result, 1)
+		go func() {
+			var v map[string]any
+			status, ok, attempted := c.up.getJSONAttempt(url, &v)
+			done <- result{status, ok, attempted}
+		}()
+
+		select {
+		case <-reading:
+		case <-time.After(5 * time.Second):
+			t.Fatal("request never started reading response body")
+		}
+		c.Stop()
+
+		select {
+		case res := <-done:
+			if res.status != 0 || res.ok || res.attempted {
+				t.Errorf("got (%d, %v, %v), want (0, false, false)", res.status, res.ok, res.attempted)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop did not interrupt JSON decode")
+		}
+		snap := counters.Snapshot()
+		if snap.UpstreamTotal != 0 || snap.UpstreamErrors != 0 {
+			t.Errorf("stats = %d total, %d errors; want 0 and 0", snap.UpstreamTotal, snap.UpstreamErrors)
+		}
+		if !r.Can("GET:" + url) {
+			t.Error("mid-decode shutdown must not persist retry backoff")
+		}
+	})
+
+	t.Run("GetSeries", func(t *testing.T) {
+		s, _ := testutil.OpenStore(t)
+		r := retry.New(s)
+		counters := stats.New()
+		rt, reading := newStreamingTransport(2)
+		c := New(rt, r, counters)
+
+		done := make(chan Outcome, 1)
+		go func() {
+			_, outcome := c.GetSeries("pod", FetchOptions{})
+			done <- outcome
+		}()
+
+		for range 2 {
+			select {
+			case <-reading:
+			case <-time.After(5 * time.Second):
+				t.Fatal("GetSeries never started reading response bodies")
+			}
+		}
+		c.Stop()
+
+		select {
+		case outcome := <-done:
+			if outcome != Unavailable {
+				t.Errorf("GetSeries outcome = %v, want Unavailable", outcome)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop did not interrupt GetSeries")
+		}
+		snap := counters.Snapshot()
+		if snap.UpstreamTotal != 0 || snap.UpstreamErrors != 0 {
+			t.Errorf("stats = %d total, %d errors; want 0 and 0", snap.UpstreamTotal, snap.UpstreamErrors)
+		}
+		for _, url := range []string{
+			API + "/radio/catalog/podcast/pod",
+			API + "/radio/catalog/podcast/pod/episodes",
+			API + "/radio/catalog/series/pod",
+			API + "/radio/catalog/series/pod/episodes",
+		} {
+			if !r.Can("GET:" + url) {
+				t.Errorf("mid-decode shutdown persisted retry backoff for %s", url)
+			}
+		}
+	})
+
+	t.Run("Manifest", func(t *testing.T) {
+		s, _ := testutil.OpenStore(t)
+		r := retry.New(s)
+		counters := stats.New()
+		rt, reading := newStreamingTransport(1)
+		c := New(rt, r, counters)
+
+		done := make(chan mediaResult, 1)
+		go func() {
+			_, res := c.episodeWithDownloadLink(Episode{ID: "ep1", EpisodeID: "l_ep1"}, "podcast")
+			done <- res
+		}()
+
+		select {
+		case <-reading:
+		case <-time.After(5 * time.Second):
+			t.Fatal("manifest fetch never started reading response body")
+		}
+		c.Stop()
+
+		select {
+		case res := <-done:
+			if res != mediaTransient {
+				t.Errorf("manifest result = %v, want mediaTransient", res)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop did not interrupt manifest decode")
+		}
+		snap := counters.Snapshot()
+		if snap.UpstreamTotal != 0 || snap.UpstreamErrors != 0 {
+			t.Errorf("stats = %d total, %d errors; want 0 and 0", snap.UpstreamTotal, snap.UpstreamErrors)
+		}
+		if !r.Can("GET:" + API + "/playback/manifest/podcast/l_ep1") {
+			t.Error("mid-decode shutdown must not persist manifest retry backoff")
+		}
+		c.manifestMu.Lock()
+		failures := c.manifestFailures["ep1"]
+		c.manifestMu.Unlock()
+		if failures != 0 {
+			t.Errorf("manifestFailures = %d, want 0", failures)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// cutOffBody delivers a partial JSON prefix, signals reading, then blocks
+// until the request context is cancelled.
+type cutOffBody struct {
+	chunk   []byte
+	ctx     context.Context
+	reading chan struct{}
+	sent    bool
+}
+
+func (b *cutOffBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		n := copy(p, b.chunk)
+		select {
+		case b.reading <- struct{}{}:
+		default:
+		}
+		return n, nil
+	}
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *cutOffBody) Close() error { return nil }
 
 // cancellable makes a gated fake give up when the request's context ends,
 // as a real transport does.

@@ -20,9 +20,14 @@ import (
 	"github.com/matsbst/kringkasting/internal/config"
 )
 
-// shutdownGrace is how long in-flight requests and the current crawl page
-// get to finish on SIGTERM; crawl checkpoints are saved per page.
-const shutdownGrace = 10 * time.Second
+const (
+	// httpShutdownGrace and closeShutdownGrace run sequentially on SIGTERM
+	// (20 s worst case), matching compose.yaml's stop_grace_period: 25s so
+	// 5 s of headroom remains for counter flushing and SQLite WAL checkpointing
+	// before SIGKILL.
+	httpShutdownGrace  = 10 * time.Second
+	closeShutdownGrace = 10 * time.Second
+)
 
 func main() {
 	cfg := config.FromEnv()
@@ -91,15 +96,16 @@ func run(cfg config.Config) error {
 	}
 	stop()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP shutdown: %v", err)
 	}
-	// ctx is cancelled, so the crawler stops after its current page and
-	// its checkpoint; then the database closes. Its own grace period, so a
-	// slow HTTP shutdown can't leave background work no time at all.
-	closeCtx, cancelClose := context.WithTimeout(context.Background(), shutdownGrace)
+	// ctx is cancelled, so background workers stop once Close cancels
+	// in-flight NRK calls; then counters flush and the database closes.
+	// Its own grace period, so a slow HTTP shutdown can't leave cleanup no
+	// time at all.
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), closeShutdownGrace)
 	defer cancelClose()
 	return application.Close(closeCtx)
 }

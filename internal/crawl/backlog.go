@@ -161,7 +161,9 @@ func (c *Crawler) processQueue(idle chan struct{}) {
 func (c *Crawler) crawlSafely(feedID string) {
 	defer func() {
 		if r := recover(); r != nil {
-			c.retry.Defer("backlog:"+feedID, 0)
+			if c.ctx.Err() == nil {
+				c.retry.Defer("backlog:"+feedID, 0)
+			}
 			err := fmt.Errorf("backlog crawl failed for %s: %v", feedID, r)
 			log.Printf("%v\n%s", err, debug.Stack())
 			if c.OnPanic != nil {
@@ -193,6 +195,9 @@ func (c *Crawler) crawl(feedID string) {
 	resetCursor := false
 
 	for range maxPagesPerRun {
+		if c.ctx.Err() != nil {
+			return
+		}
 		skip, err := c.store.ReadEpisodeIDs(feedID)
 		if err != nil {
 			c.pause(feedID, "databaselesing feilet")
@@ -205,6 +210,9 @@ func (c *Crawler) crawl(feedID string) {
 		page := c.nrk.GetEpisodePage(feedID, cursor, skip,
 			func(episodeID string) { c.store.RecordEpisodeFailure(feedID, episodeID) }, series.CatalogKind)
 		if page == nil {
+			if c.ctx.Err() != nil {
+				return
+			}
 			// NRK hiccup: keep the cursor so a later run resumes from here
 			log.Printf("Backlog crawl for %s paused at cursor %s", feedID, cursorOrNull(cursor))
 			c.recordEvent(feedID + ": pauset – NRK utilgjengelig")
@@ -245,6 +253,9 @@ func (c *Crawler) crawl(feedID string) {
 			c.AfterPage(feedID)
 		}
 		if page.TransientFailures > 0 {
+			if c.ctx.Err() != nil {
+				return
+			}
 			// NRK hiccups on some manifests: retry this page later instead
 			// of advancing past (and losing) those episodes forever
 			log.Printf("Backlog crawl for %s paused: %d transient manifest failures", feedID, page.TransientFailures)
@@ -276,6 +287,9 @@ func (c *Crawler) crawl(feedID string) {
 		}
 	}
 
+	if c.ctx.Err() != nil {
+		return
+	}
 	// nothing failed: a fixed pause, without the escalating backoff (which
 	// would grow to a day for a long archive)
 	c.retry.SetDeadline("backlog:"+feedID, clock.NowMs()+pageLimitPause.Milliseconds())
@@ -283,6 +297,9 @@ func (c *Crawler) crawl(feedID string) {
 }
 
 func (c *Crawler) pause(feedID, reason string) {
+	if c.ctx.Err() != nil {
+		return
+	}
 	c.recordEvent(feedID + ": pauset – " + reason)
 	c.retry.Defer("backlog:"+feedID, 0)
 }
