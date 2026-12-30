@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -480,5 +482,312 @@ func TestUmbrellaSeasonFailureRetriesSoon(t *testing.T) {
 	got, _ = feeds.GetSeries("paraply")
 	if len(got.Episodes) != 2 {
 		t.Errorf("the failed season wasn't fetched again: %d episodes", len(got.Episodes))
+	}
+}
+
+// Multi-page sequential podcasts default to sort=asc (oldest first) on NRK;
+// incremental refreshes switch to sort=desc so newly published episodes are
+// discovered on page 1 in 2 listing requests regardless of archive depth.
+func TestSequentialRefreshDiscoversNewEpisodes(t *testing.T) {
+	defer clock.Unpin()
+	base := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	clock.Pin(base)
+
+	for _, tc := range []struct {
+		name      string
+		stored    int
+		published int
+		wantPages int
+	}{
+		{name: "single page (doemt-style) makes 1 request", stored: 7, published: 8, wantPages: 1},
+		{name: "60 episodes + 1 new switches to sort=desc", stored: 60, published: 61, wantPages: 2},
+		{name: "550 episodes + 2 new switches to sort=desc without walking 10 pages", stored: 550, published: 552, wantPages: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			feeds, s, fake, _ := env(t, func(method, rawURL string) testutil.Reply {
+				if r, ok := manifestOK(rawURL); ok {
+					return r
+				}
+				if strings.Contains(rawURL, "/radio/catalog/podcast/seq/episodes") {
+					u, _ := url.Parse(rawURL)
+					page, _ := strconv.Atoi(u.Query().Get("page"))
+					if page < 1 {
+						page = 1
+					}
+					sortParam := "asc"
+					if strings.EqualFold(u.Query().Get("sort"), "desc") {
+						sortParam = "desc"
+					}
+					start := (page - 1) * 50
+					end := min(start+50, tc.published)
+					eps := make([]any, 0, max(0, end-start))
+					appendEp := func(i int) {
+						id := fmt.Sprintf("ep%04d", i)
+						eps = append(eps, map[string]any{
+							"id": id, "episodeId": "l_" + id, "titles": map[string]any{"title": id},
+							"date":              base.Add(-time.Duration(tc.published-i) * time.Hour).Format(time.RFC3339),
+							"durationInSeconds": 60,
+							"_links":            map[string]any{"share": map[string]any{"href": "https://radio.nrk.no/podkast/seq/l_" + id}},
+						})
+					}
+					if sortParam == "desc" {
+						for i := tc.published - start; i > tc.published-end; i-- {
+							appendEp(i)
+						}
+					} else {
+						for i := start + 1; i <= end; i++ {
+							appendEp(i)
+						}
+					}
+					links := map[string]any{
+						"self": map[string]any{"href": fmt.Sprintf("/radio/catalog/podcast/seq/episodes?page=%d&pageSize=50&sort=%s", page, sortParam)},
+					}
+					if end < tc.published {
+						links["next"] = map[string]any{"href": fmt.Sprintf("/radio/catalog/podcast/seq/episodes?page=%d&pageSize=50&sort=%s", page+1, sortParam)}
+					}
+					return reply(map[string]any{
+						"seriesType": "sequential",
+						"_links":     links,
+						"_embedded":  map[string]any{"episodes": eps},
+					})
+				}
+				return testutil.Reply{Status: 404}
+			})
+
+			kind := store.KindPodcast
+			storedEps := make([]store.Episode, 0, tc.stored)
+			for i := 1; i <= tc.stored; i++ {
+				id := fmt.Sprintf("ep%04d", i)
+				storedEps = append(storedEps, store.Episode{
+					ID: id, Title: id, URL: "https://x/" + id + ".m3u8", ShareLink: "s",
+					Date: base.Add(-time.Duration(tc.published-i) * time.Hour), DurationInSeconds: 60,
+				})
+			}
+			s.WriteSeries(&store.Series{
+				ID: "seq", Title: "Seq", Link: "l", LastFetchedAt: base,
+				CatalogKind: &kind, BacklogComplete: true, Episodes: storedEps,
+			})
+			s.ExpireSeries("seq")
+
+			got, err := feeds.GetSeries("seq")
+			if err != nil || got == nil {
+				t.Fatalf("GetSeries: %+v, %v", got, err)
+			}
+			if len(got.Episodes) != tc.published {
+				t.Fatalf("episodes = %d, want %d", len(got.Episodes), tc.published)
+			}
+			wantNewest := fmt.Sprintf("ep%04d", tc.published)
+			if got.Episodes[0].ID != wantNewest {
+				t.Errorf("newest episode = %s, want %s", got.Episodes[0].ID, wantNewest)
+			}
+			if s.HasState("refresh-progress:seq") {
+				t.Error("refresh-progress must be cleared after completing refresh")
+			}
+			if fake.Count("/radio/catalog/podcast/seq/episodes") != tc.wantPages {
+				t.Errorf("listing requests = %d, want %d (%v)", fake.Count("/radio/catalog/podcast/seq/episodes"), tc.wantPages, fake.Requests)
+			}
+			wantManifests := tc.published - tc.stored
+			if fake.Count("/playback/manifest/") != wantManifests {
+				t.Errorf("manifest requests = %d, want %d", fake.Count("/playback/manifest/"), wantManifests)
+			}
+		})
+	}
+}
+
+// If NRK ever ignores sort=desc on a >500-episode sequential podcast and keeps
+// returning sort=asc, the refresh falls back to walking forward, checkpoints
+// its ascending cursor at the 10-page cap, and discovers new episodes on resume.
+func TestSequentialRefreshResumesAscendingFallbackBeyondPageCap(t *testing.T) {
+	defer clock.Unpin()
+	base := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	clock.Pin(base)
+
+	const stored, published = 550, 551 // 12 pages of 50 -> crosses the 10-page cap
+	feeds, s, fake, _ := env(t, func(method, rawURL string) testutil.Reply {
+		if r, ok := manifestOK(rawURL); ok {
+			return r
+		}
+		if strings.Contains(rawURL, "/radio/catalog/podcast/longseq/episodes") {
+			u, _ := url.Parse(rawURL)
+			page, _ := strconv.Atoi(u.Query().Get("page"))
+			if page < 1 {
+				page = 1
+			}
+			start := (page - 1) * 50
+			end := min(start+50, published)
+			eps := make([]any, 0, max(0, end-start))
+			for i := start + 1; i <= end; i++ {
+				id := fmt.Sprintf("ep%04d", i)
+				eps = append(eps, map[string]any{
+					"id": id, "episodeId": "l_" + id, "titles": map[string]any{"title": id},
+					"date":              base.Add(-time.Duration(published-i) * time.Hour).Format(time.RFC3339),
+					"durationInSeconds": 60,
+					"_links":            map[string]any{"share": map[string]any{"href": "https://radio.nrk.no/podkast/longseq/l_" + id}},
+				})
+			}
+			links := map[string]any{
+				"self": map[string]any{"href": fmt.Sprintf("/radio/catalog/podcast/longseq/episodes?page=%d&pageSize=50&sort=asc", page)},
+			}
+			if end < published {
+				links["next"] = map[string]any{"href": fmt.Sprintf("/radio/catalog/podcast/longseq/episodes?page=%d&pageSize=50&sort=asc", page+1)}
+			}
+			return reply(map[string]any{
+				"seriesType": "sequential",
+				"_links":     links,
+				"_embedded":  map[string]any{"episodes": eps},
+			})
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	kind := store.KindPodcast
+	storedEps := make([]store.Episode, 0, stored)
+	for i := 1; i <= stored; i++ {
+		id := fmt.Sprintf("ep%04d", i)
+		storedEps = append(storedEps, store.Episode{
+			ID: id, Title: id, URL: "https://x/" + id + ".m3u8", ShareLink: "s",
+			Date: base.Add(-time.Duration(published-i) * time.Hour), DurationInSeconds: 60,
+		})
+	}
+	s.WriteSeries(&store.Series{
+		ID: "longseq", Title: "LongSeq", Link: "l", LastFetchedAt: base,
+		CatalogKind: &kind, BacklogComplete: true, Episodes: storedEps,
+	})
+	s.ExpireSeries("longseq")
+
+	// Round 1: tries sort=desc once, falls back to walking pages 1..10, checkpoints at page 10
+	got, err := feeds.GetSeries("longseq")
+	if err != nil || got == nil || len(got.Episodes) != stored {
+		t.Fatalf("round 1: %d episodes, err=%v", len(got.Episodes), err)
+	}
+	if !s.HasState("refresh-progress:longseq") {
+		t.Fatal("round 1 must save refresh-progress after hitting the page cap")
+	}
+	if fake.Count("/playback/manifest/") != 0 {
+		t.Errorf("round 1 fetched %d manifests, want 0", fake.Count("/playback/manifest/"))
+	}
+
+	// Round 2: resumes at page 10 -> 11 -> 12 and discovers ep0551
+	clock.Pin(base.Add(time.Hour))
+	got, err = feeds.GetSeries("longseq")
+	if err != nil || got == nil || len(got.Episodes) != published {
+		t.Fatalf("round 2: %d episodes, err=%v", len(got.Episodes), err)
+	}
+	if got.Episodes[0].ID != "ep0551" {
+		t.Errorf("newest episode = %s, want ep0551", got.Episodes[0].ID)
+	}
+	if s.HasState("refresh-progress:longseq") {
+		t.Error("refresh-progress must be cleared after completing the walk")
+	}
+	if fake.Count("/playback/manifest/") != 1 {
+		t.Errorf("total manifest requests = %d, want 1", fake.Count("/playback/manifest/"))
+	}
+}
+
+// When a multi-page sequential show switches to sort=desc and a later page
+// fails transiently, refresh-progress saves the sort=desc cursor and resumes
+// newest-first without rescanning older pages.
+func TestSequentialRefreshResumesDescendingCheckpoint(t *testing.T) {
+	defer clock.Unpin()
+	base := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	clock.Pin(base)
+
+	const stored, published = 120, 180 // 60 new episodes -> needs 2 sort=desc pages
+	page2Fails := true
+	feeds, s, fake, _ := env(t, func(method, rawURL string) testutil.Reply {
+		if r, ok := manifestOK(rawURL); ok {
+			return r
+		}
+		if strings.Contains(rawURL, "/radio/catalog/podcast/seqdesc/episodes") {
+			u, _ := url.Parse(rawURL)
+			page, _ := strconv.Atoi(u.Query().Get("page"))
+			if page < 1 {
+				page = 1
+			}
+			sortParam := "asc"
+			if strings.EqualFold(u.Query().Get("sort"), "desc") {
+				sortParam = "desc"
+			}
+			if sortParam == "desc" && page == 2 && page2Fails {
+				return testutil.Reply{Status: 503}
+			}
+			start := (page - 1) * 50
+			end := min(start+50, published)
+			eps := make([]any, 0, max(0, end-start))
+			appendEp := func(i int) {
+				id := fmt.Sprintf("ep%04d", i)
+				eps = append(eps, map[string]any{
+					"id": id, "episodeId": "l_" + id, "titles": map[string]any{"title": id},
+					"date":              base.Add(-time.Duration(published-i) * time.Hour).Format(time.RFC3339),
+					"durationInSeconds": 60,
+					"_links":            map[string]any{"share": map[string]any{"href": "https://radio.nrk.no/podkast/seqdesc/l_" + id}},
+				})
+			}
+			if sortParam == "desc" {
+				for i := published - start; i > published-end; i-- {
+					appendEp(i)
+				}
+			} else {
+				for i := start + 1; i <= end; i++ {
+					appendEp(i)
+				}
+			}
+			links := map[string]any{
+				"self": map[string]any{"href": fmt.Sprintf("/radio/catalog/podcast/seqdesc/episodes?page=%d&pageSize=50&sort=%s", page, sortParam)},
+			}
+			if end < published {
+				links["next"] = map[string]any{"href": fmt.Sprintf("/radio/catalog/podcast/seqdesc/episodes?page=%d&pageSize=50&sort=%s", page+1, sortParam)}
+			}
+			return reply(map[string]any{
+				"seriesType": "sequential",
+				"_links":     links,
+				"_embedded":  map[string]any{"episodes": eps},
+			})
+		}
+		return testutil.Reply{Status: 404}
+	})
+
+	kind := store.KindPodcast
+	storedEps := make([]store.Episode, 0, stored)
+	for i := 1; i <= stored; i++ {
+		id := fmt.Sprintf("ep%04d", i)
+		storedEps = append(storedEps, store.Episode{
+			ID: id, Title: id, URL: "https://x/" + id + ".m3u8", ShareLink: "s",
+			Date: base.Add(-time.Duration(published-i) * time.Hour), DurationInSeconds: 60,
+		})
+	}
+	s.WriteSeries(&store.Series{
+		ID: "seqdesc", Title: "SeqDesc", Link: "l", LastFetchedAt: base,
+		CatalogKind: &kind, BacklogComplete: true, Episodes: storedEps,
+	})
+	s.ExpireSeries("seqdesc")
+
+	// Round 1: switches to sort=desc, keeps page 1's 50 new episodes, checkpoints sort=desc page 1
+	got, err := feeds.GetSeries("seqdesc")
+	if err != nil || got == nil || len(got.Episodes) != stored+50 {
+		t.Fatalf("round 1: %d episodes, err=%v", len(got.Episodes), err)
+	}
+	var progress struct {
+		Cursor         string   `json:"cursor"`
+		StopEpisodeIDs []string `json:"stopEpisodeIds"`
+	}
+	wantCursor := "/radio/catalog/podcast/seqdesc/episodes?page=1&pageSize=50&sort=desc"
+	if !s.ReadState("refresh-progress:seqdesc", &progress) || progress.Cursor != wantCursor {
+		t.Fatalf("checkpoint = %+v, want cursor %q", progress, wantCursor)
+	}
+
+	// Round 2: resumes directly at sort=desc page 1 -> page 2, stops at original boundary
+	page2Fails = false
+	clock.Pin(base.Add(time.Hour))
+	fake.Requests = nil
+	got, err = feeds.GetSeries("seqdesc")
+	if err != nil || got == nil || len(got.Episodes) != published {
+		t.Fatalf("round 2: %d episodes, err=%v", len(got.Episodes), err)
+	}
+	if s.HasState("refresh-progress:seqdesc") {
+		t.Error("refresh-progress must be cleared after resume finishes")
+	}
+	if fake.Count("sort=desc") != 2 || fake.Count("page=3") != 0 {
+		t.Errorf("resume requests = %v, want 2 sort=desc pages and no page 3", fake.Requests)
 	}
 }

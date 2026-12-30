@@ -41,10 +41,12 @@ type episodeWithMedia struct {
 
 // episodesPage is /radio/catalog/{kind}/{id}/episodes[?page=…].
 type episodesPage struct {
-	Embedded struct {
+	SeriesType string `json:"seriesType"`
+	Embedded   struct {
 		Episodes []Episode `json:"episodes"`
 	} `json:"_embedded"`
 	Links struct {
+		Self *link `json:"self"`
 		Next *link `json:"next"`
 	} `json:"_links"`
 }
