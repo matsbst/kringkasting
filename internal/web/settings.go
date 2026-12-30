@@ -23,9 +23,8 @@ type integrations struct {
 
 const integrationsKey = "settings:integrations"
 
-// freshLogin: the Umami script runs on every public page and error
-// reports carry stack traces, so changing either needs a login this
-// recent, not just a session a stolen cookie could ride on.
+// freshLogin: changing passkeys, the Umami script or error reports needs
+// a login this recent, not just a session a stolen cookie could ride on.
 const freshLogin = 10 * time.Minute
 
 var umamiID = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)

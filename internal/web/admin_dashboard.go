@@ -149,10 +149,11 @@ type adminView struct {
 
 // passkeyView is what the login page and the dashboard show of passkeys.
 type passkeyView struct {
-	// Available: the origin can hold passkeys; Ready: one is registered
-	Available, Ready, TokenLoginOff bool
-	List                            []passkeyRow
-	Sessions                        int
+	// Available: the origin can hold passkeys; Ready: one is registered;
+	// Fresh: signed in recently enough to add or remove passkeys
+	Available, Ready, TokenLoginOff, Fresh bool
+	List                                   []passkeyRow
+	Sessions                               int
 }
 
 type passkeyRow struct {

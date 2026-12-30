@@ -181,6 +181,10 @@ func (s *Server) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, message{"Logg inn først"})
 		return
 	}
+	if !s.freshSession(r) {
+		writeJSON(w, http.StatusForbidden, message{"Logg inn på nytt for å legge til en passnøkkel"})
+		return
+	}
 	var body struct {
 		Name string `json:"name"`
 	}
@@ -216,6 +220,10 @@ func (s *Server) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) passkeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticated(r) {
 		writeJSON(w, http.StatusUnauthorized, message{"Logg inn først"})
+		return
+	}
+	if !s.freshSession(r) {
+		writeJSON(w, http.StatusForbidden, message{"Logg inn på nytt for å legge til en passnøkkel"})
 		return
 	}
 	c, ok := s.passkeys.finish(r, true)
@@ -305,8 +313,11 @@ func (s *Server) passkeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 // deletePasskey removes one (admin form); the notice to show.
-func (s *Server) deletePasskey(id string) string {
-	removed, err := s.Store.DeletePasskey(id)
+func (s *Server) deletePasskey(r *http.Request) string {
+	if !s.freshSession(r) {
+		return "Logg inn på nytt for å fjerne en passnøkkel"
+	}
+	removed, err := s.Store.DeletePasskey(r.PostForm.Get("passkey"))
 	switch {
 	case err != nil:
 		log.Printf("delete passkey: %v", err)
@@ -319,7 +330,7 @@ func (s *Server) deletePasskey(id string) string {
 
 // passkeyView: availability for the login page; with list, also the
 // registered passkeys and session count for the dashboard.
-func (s *Server) passkeyView(list bool) passkeyView {
+func (s *Server) passkeyView(r *http.Request, list bool) passkeyView {
 	view := passkeyView{Available: s.passkeys != nil}
 	if !view.Available {
 		return view
@@ -329,6 +340,7 @@ func (s *Server) passkeyView(list bool) passkeyView {
 	if !list {
 		return view
 	}
+	view.Fresh = s.freshSession(r)
 	stored, err := s.Store.ListPasskeys()
 	if err != nil {
 		log.Printf("list passkeys: %v", err)
