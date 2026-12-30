@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/matsbst/kringkasting/internal/clock"
+	"github.com/matsbst/kringkasting/internal/feedid"
 	"github.com/matsbst/kringkasting/internal/nrklink"
 	"github.com/matsbst/kringkasting/internal/store"
 )
@@ -18,6 +19,7 @@ type Show struct {
 	Title       string
 	Description *string
 	ImageURL    string
+	Link        string
 	// Umbrella: the series publishes standalone shows as seasons
 	Umbrella bool
 }
@@ -100,7 +102,8 @@ func (c *Client) show(kind store.CatalogKind, seriesID string) (*Show, store.Cat
 		if status == http.StatusOK && ok && body.Series != nil {
 			s := body.Series
 			return &Show{SeriesID: s.ID, Title: s.Titles.Title, Description: s.Titles.Subtitle,
-				ImageURL: closestImage(s.SquareImage, s.Image, 400), Umbrella: body.SeriesType == "umbrella"}, k, Found
+				ImageURL: closestImage(s.SquareImage, s.Image, 400), Link: seriesLink(body.Links.Share, k, s.ID),
+				Umbrella: body.SeriesType == "umbrella"}, k, Found
 		}
 	}
 	if transient {
@@ -116,7 +119,8 @@ func (c *Client) season(kind store.CatalogKind, seriesID, seasonID string) (*Sho
 	switch {
 	case status == http.StatusOK && ok:
 		return &Show{SeriesID: seriesID, SeasonID: seasonID, Title: body.Titles.Title, Description: body.Titles.Subtitle,
-			ImageURL: closestImage(body.SquareImage, body.Image, 400)}, Found
+			ImageURL: closestImage(body.SquareImage, body.Image, 400),
+			Link:     seriesLink(body.Links.Share, kind, feedid.Season(seriesID, seasonID))}, Found
 	case isTransient(status):
 		return nil, Unavailable
 	}

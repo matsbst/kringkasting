@@ -95,7 +95,7 @@ func TestLinkSearch(t *testing.T) {
 		contains    []string
 	}{
 		{"podcast", "https://radio.nrk.no/podkast/sentralbordet",
-			[]string{"/api/feeds/sentralbordet"}, []string{"Fra NRK-lenken", "Sentralbordet"}},
+			[]string{"/api/feeds/sentralbordet"}, []string{"Fra NRK-lenken", "Sentralbordet", `href="https://radio.nrk.no/podkast/sentralbordet"`}},
 		{"podcast without scheme", "radio.nrk.no/podkast/sentralbordet/",
 			[]string{"/api/feeds/sentralbordet"}, nil},
 		{"season", "https://radio.nrk.no/podkast/musikkhistorier/sesong/miles-davis--bak-mytene",
@@ -108,7 +108,8 @@ func TestLinkSearch(t *testing.T) {
 			"https://radio.nrk.no/podkast/sentralbordet/l_1de12aee-3b7a-4a14-a12a-ee3b7a8a14a7?utm_source=share&utm_medium=x",
 			[]string{"/api/feeds/sentralbordet"}, []string{"Lenken går til én episode"}},
 		{"radio series season", "https://radio.nrk.no/serie/radioteatret/sesong/2026",
-			[]string{"/api/feeds/radioteatret/sesong/2026", "/api/feeds/radioteatret"}, []string{"Hele serien"}},
+			[]string{"/api/feeds/radioteatret/sesong/2026", "/api/feeds/radioteatret"},
+			[]string{"Hele serien", `href="https://radio.nrk.no/serie/radioteatret/sesong/2026"`, `href="https://radio.nrk.no/serie/radioteatret"`}},
 	} {
 		status, html := fragment(t, a, c.query)
 		if status != http.StatusOK {

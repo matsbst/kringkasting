@@ -45,9 +45,12 @@ type SeriesSummary struct {
 	ImageURL    *string `json:"imageUrl"`
 	// StreamOnly: NRK offers this show only as HLS; needs an HLS-capable app.
 	StreamOnly bool `json:"streamOnly,omitempty"`
+	// nrkURL is the NRK web page for the "Hos NRK" link (not part of the JSON API).
+	nrkURL string
 }
 
-// FeedID is also the path under /api/feeds/ and NRK's path under /podkast/.
+// FeedID is also the path under /api/feeds/ and NRK's path under /podkast/
+// (or /serie/ for radio series).
 func (s SeriesSummary) FeedID() string {
 	if s.SeasonID != "" {
 		return feedid.Season(s.SeriesID, s.SeasonID)
@@ -69,6 +72,14 @@ func (s *Server) toSummaries(results []nrk.SearchResult) []SeriesSummary {
 		summary := SeriesSummary{SeriesID: result.SeriesID, Title: result.Title, Description: result.Description}
 		if result.Type == "customSeason" && result.SeasonID != nil && *result.SeasonID != "" {
 			summary.SeasonID = *result.SeasonID
+		}
+		// Search hits carry only type ("podcast", "series", "customSeason")
+		// with no share link or parent catalog kind. NRK's customSeason hits
+		// are standalone shows under umbrella podcasts (/podkast/…); radio
+		// series hits have type "series" (/serie/…), while pasted radio series
+		// season links are resolved via nrk.Client.Resolve with NRK's share link.
+		if result.Type == "series" {
+			summary.nrkURL = "https://radio.nrk.no/serie/" + summary.FeedID()
 		}
 		if image := pickImage(images, 400); image != "" {
 			summary.ImageURL = &image
@@ -156,7 +167,7 @@ func (s *Server) find(query string) found {
 		ids := make([]string, len(resolution.Shows))
 		for i, show := range resolution.Shows {
 			summary := SeriesSummary{SeriesID: show.SeriesID, SeasonID: show.SeasonID, Title: show.Title,
-				Description: show.Description}
+				Description: show.Description, nrkURL: show.Link}
 			if show.ImageURL != "" {
 				image := show.ImageURL
 				summary.ImageURL = &image
@@ -308,12 +319,16 @@ func (s *Server) cards(origin string, summaries []SeriesSummary) []card {
 	cards := make([]card, len(summaries))
 	for i, summary := range summaries {
 		feedURL := origin + "/api/feeds/" + summary.FeedID()
+		nrkURL := summary.nrkURL
+		if nrkURL == "" {
+			nrkURL = "https://radio.nrk.no/podkast/" + summary.FeedID()
+		}
 		c := card{
 			SeriesSummary: summary,
 			FeedURL:       feedURL,
 			// the QR code's address: finds exactly this feed, dialog open
 			ShareURL:    handoffURL(origin, summary.FeedID()),
-			NrkURL:      "https://radio.nrk.no/podkast/" + summary.FeedID(),
+			NrkURL:      nrkURL,
 			DialogID:    dialogID(summary.FeedID()),
 			Apps:        apps(feedURL),
 			SpotifyIcon: appIcons["spotify"],
