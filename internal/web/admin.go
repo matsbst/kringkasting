@@ -161,6 +161,10 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	// failures count, and the client address can't be forged with
 	// headers, so others can't lock the admin out from one address.
 	if tokens, ok := r.PostForm["token"]; ok {
+		if s.tokenLoginOff() {
+			s.adminPage(w, r, adminView{Login: true, TokenOff: true})
+			return
+		}
 		client := clientKey(r)
 		if !s.limiter.allowScoped("adminlogin", client, 5, 1.0/60, 20, 1.0/30) {
 			s.adminPage(w, r, adminView{Login: true, Limited: true})
@@ -171,10 +175,6 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.limiter.refundScoped("adminlogin", client)
-		if s.tokenLoginOff() {
-			s.adminPage(w, r, adminView{Login: true, TokenOff: true})
-			return
-		}
 		if err := s.startSession(w, r, "token"); err != nil {
 			log.Printf("start admin session: %v", err)
 			s.adminPage(w, r, adminView{Login: true, Failed: true})

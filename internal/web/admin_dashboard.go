@@ -140,7 +140,7 @@ type dashboard struct {
 
 type adminView struct {
 	// Failed: wrong token; Limited: too many failed attempts; TokenOff:
-	// the right token, but token login is off (ADMIN_PASSKEY_ONLY)
+	// token login is off (ADMIN_PASSKEY_ONLY)
 	Login, Failed, Limited, TokenOff bool
 	Dashboard                        *dashboard
 	Passkeys                         passkeyView

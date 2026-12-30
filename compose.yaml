@@ -15,6 +15,8 @@ services:
       APP_ORIGIN: ${APP_ORIGIN:-}
       # Optional: enable the admin dashboard at /admin. Unset = disabled.
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      # Optional: set to true to disable token login once a passkey is registered.
+      ADMIN_PASSKEY_ONLY: ${ADMIN_PASSKEY_ONLY:-}
       # Optional: Sentry-protocol DSN (works with self-hosted Bugsink).
       SENTRY_DSN: ${SENTRY_DSN:-}
       # Optional: cookieless Umami analytics (both must be set to enable).
