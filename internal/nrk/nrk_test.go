@@ -129,6 +129,59 @@ func TestComingEpisodeIsSkippedUntilAvailable(t *testing.T) {
 	}
 }
 
+func TestNotYetAvailable(t *testing.T) {
+	now := time.Date(2026, 12, 31, 11, 3, 0, 0, time.UTC)
+	withFrom := func(date string) Episode {
+		var e Episode
+		_ = json.Unmarshal([]byte(`{"usageRights":{"from":{"date":"`+date+`"}}}`), &e)
+		return e
+	}
+	for _, tc := range []struct {
+		name string
+		e    Episode
+		want bool
+	}{
+		{"missing usageRights", Episode{}, false},
+		{"empty date", withFrom(""), false},
+		{"malformed date fails open", withFrom("1. januar 2027"), false},
+		{"starts exactly now", withFrom("2026-12-31T12:03:00+01:00"), false},
+		{"already started", withFrom("2026-12-30T12:03:00+01:00"), false},
+		{"starts later", withFrom("2026-12-31T12:04:00+01:00"), true},
+	} {
+		if got := tc.e.notYetAvailable(now); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// the backlog crawl must not look up or record a failure for a coming episode
+func TestEpisodePageSkipsComingEpisode(t *testing.T) {
+	defer clock.Unpin()
+	clock.Pin(time.Date(2026, 12, 31, 9, 54, 0, 0, time.UTC))
+	coming := nrkEpisode("new")
+	coming["usageRights"] = map[string]any{"from": map[string]any{"date": "2026-12-31T12:03:00+01:00"}}
+	c, fake := newClient(t, func(method, url string) testutil.Reply {
+		switch {
+		case method == "HEAD":
+			return testutil.Reply{Status: 200}
+		case strings.Contains(url, "/radio/catalog/podcast/pod/episodes"):
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{coming, nrkEpisode("old")}}})
+		case strings.Contains(url, "/playback/manifest/podcast/"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{map[string]any{"url": "https://podkast.nrk.no/x.mp3"}}}})
+		}
+		return testutil.Reply{Status: 404}
+	})
+	kind := store.KindPodcast
+	var failed []string
+	page := c.GetEpisodePage("pod", "", nil, func(id string) { failed = append(failed, id) }, &kind)
+	if page == nil || len(page.Episodes) != 1 || page.Episodes[0].ID != "old" || len(failed) != 0 {
+		t.Fatalf("page %+v, failures %v", page, failed)
+	}
+	if fake.Count("/playback/manifest/podcast/l_new") != 0 {
+		t.Error("an episode whose rights haven't started was looked up")
+	}
+}
+
 func TestNotFoundVersusOutage(t *testing.T) {
 	c, _ := newClient(t, func(string, string) testutil.Reply { return testutil.Reply{Status: 404} })
 	if _, outcome := c.GetSeries("nope", FetchOptions{}); outcome != NotFound {
