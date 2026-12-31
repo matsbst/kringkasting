@@ -374,13 +374,13 @@ func collect(candidates []Episode, results []resolved, onFailure OnEpisodeFailur
 	return episodes, transient
 }
 
+// filterSkipped drops episodes in skip and episodes whose rights haven't
+// started yet: those aren't stored, so a later refresh picks them up as new.
 func filterSkipped(candidates []Episode, skip map[string]bool) []Episode {
-	if skip == nil {
-		return candidates
-	}
+	now := clock.Now()
 	out := []Episode{}
 	for _, e := range candidates {
-		if !skip[e.ID] {
+		if !skip[e.ID] && !e.notYetAvailable(now) {
 			out = append(out, e)
 		}
 	}
@@ -769,9 +769,6 @@ func (c *Client) GetEpisodePage(feedID, cursorHref string, skip map[string]bool,
 		playbackKind = "series"
 	}
 	fresh := filterSkipped(body.Embedded.Episodes, skip)
-	if fresh == nil {
-		fresh = []Episode{}
-	}
 	collected, transient := collect(fresh, c.resolveAll(fresh, backlogConcurrency, playbackKind), onFailure)
 	next := ""
 	if body.Links.Next != nil {
