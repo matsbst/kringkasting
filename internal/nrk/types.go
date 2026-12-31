@@ -1,6 +1,10 @@
 package nrk
 
-import "github.com/matsbst/kringkasting/internal/feedid"
+import (
+	"time"
+
+	"github.com/matsbst/kringkasting/internal/feedid"
+)
 
 // NRK API response shapes, covering only the fields Kringkasting reads.
 // Checked against the recorded responses in testdata/nrk and the opt-in
@@ -34,9 +38,27 @@ type Episode struct {
 	Titles            titles `json:"titles"`
 	Date              string `json:"date"`
 	DurationInSeconds int64  `json:"durationInSeconds"`
-	Links             struct {
+	// UsageRights.From is when the episode becomes playable: NRK lists
+	// daily shows hours before their rights start
+	UsageRights *struct {
+		From *struct {
+			Date string `json:"date"`
+		} `json:"from"`
+	} `json:"usageRights"`
+	Links struct {
 		Share *link `json:"share"`
 	} `json:"_links"`
+}
+
+// notYetAvailable reports whether the episode's rights start after now.
+// Its manifest would be 200 with playable=null (ProgramRightsHasNotStarted),
+// which would otherwise be recorded as a failure and hidden for a day.
+func (e Episode) notYetAvailable(now time.Time) bool {
+	if e.UsageRights == nil || e.UsageRights.From == nil || e.UsageRights.From.Date == "" {
+		return false
+	}
+	from, err := time.Parse(time.RFC3339, e.UsageRights.From.Date)
+	return err == nil && from.After(now)
 }
 
 // episodeWithMedia is an episode with its resolved download link.

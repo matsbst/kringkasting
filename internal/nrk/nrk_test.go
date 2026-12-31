@@ -86,6 +86,49 @@ func TestGetSeriesParsesAndDropsUnavailable(t *testing.T) {
 	}
 }
 
+// NRK lists daily shows hours before their rights start; until then the
+// manifest is 200 with playable=null. Such an episode must not be looked up
+// or recorded as a failure (which would hide it for a day), and must be
+// picked up by the first refresh after it goes live.
+func TestComingEpisodeIsSkippedUntilAvailable(t *testing.T) {
+	defer clock.Unpin()
+	now := time.Date(2026, 12, 31, 9, 54, 0, 0, time.UTC)
+	clock.Pin(now)
+	coming := nrkEpisode("new")
+	coming["usageRights"] = map[string]any{"from": map[string]any{"date": "2026-12-31T12:03:00+01:00"}}
+	live := nrkEpisode("old")
+	live["usageRights"] = map[string]any{"from": map[string]any{"date": "2026-12-30T12:03:00+01:00"}}
+	handler := func(method, url string) testutil.Reply {
+		switch {
+		case method == "HEAD":
+			return testutil.Reply{Status: 200}
+		case strings.Contains(url, "/radio/catalog/podcast/pod/episodes"):
+			return jsonReply(map[string]any{"_embedded": map[string]any{"episodes": []any{coming, live}}})
+		case strings.HasSuffix(url, "/radio/catalog/podcast/pod"):
+			return jsonReply(map[string]any{"seriesType": "standard", "series": map[string]any{"id": "pod", "titles": map[string]any{"title": "Pod"}}})
+		case strings.Contains(url, "/playback/manifest/podcast/"):
+			return jsonReply(map[string]any{"playable": map[string]any{"assets": []any{map[string]any{"url": "https://podkast.nrk.no/x.mp3"}}}})
+		}
+		return testutil.Reply{Status: 404}
+	}
+	c, fake := newClient(t, handler)
+	var failed []string
+	onFailure := func(id string) { failed = append(failed, id) }
+	series, _ := c.GetSeries("pod", FetchOptions{OnEpisodeFailure: onFailure})
+	if len(series.Episodes) != 1 || series.Episodes[0].ID != "old" || len(failed) != 0 {
+		t.Fatalf("before release: episodes %+v, failures %v", series.Episodes, failed)
+	}
+	if fake.Count("/playback/manifest/podcast/l_new") != 0 {
+		t.Error("an episode whose rights haven't started was looked up")
+	}
+
+	clock.Pin(now.Add(3 * time.Hour))
+	result := c.GetNewEpisodes("pod", store.KindPodcast, FetchOptions{SkipEpisodeIDs: map[string]bool{"old": true}, OnEpisodeFailure: onFailure})
+	if result == nil || len(result.Episodes) != 1 || result.Episodes[0].ID != "new" || len(failed) != 0 {
+		t.Fatalf("after release: %+v, failures %v", result, failed)
+	}
+}
+
 func TestNotFoundVersusOutage(t *testing.T) {
 	c, _ := newClient(t, func(string, string) testutil.Reply { return testutil.Reply{Status: 404} })
 	if _, outcome := c.GetSeries("nope", FetchOptions{}); outcome != NotFound {
